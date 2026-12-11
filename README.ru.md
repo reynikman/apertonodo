@@ -107,6 +107,13 @@ https://github.com/apertono/extensions (той же командой; снача
 `./scripts/extension.sh add folder` и `./scripts/extension.sh add lyrics`.
 Договор расширения — `contracts/extension-api.md`.
 
+## Home Assistant
+
+Нативная HACS-совместимая интеграция для Home Assistant вынесена в отдельный репозиторий:
+https://github.com/reynikman/apertonodo-homeassistant
+
+Она работает напрямую через REST API `/v1/*` и поддерживает настройку через UI, медиабраузер, очереди воспроизведения, опциональную обёртку `media_player` и нативные LLM-инструменты Assist.
+
 ## Обратный прокси
 
 Чтобы открыть сервер из интернета, поставьте перед ним обратный прокси с HTTPS.

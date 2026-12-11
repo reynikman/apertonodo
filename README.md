@@ -106,6 +106,13 @@ Updated from an older version where `folder` and `lyrics` were part of `docker-c
 `./scripts/extension.sh add folder` and `./scripts/extension.sh add lyrics` once.
 The extension contract is in `contracts/extension-api.md`.
 
+## Home Assistant
+
+A native HACS-compatible Home Assistant integration is available in a separate repository:
+https://github.com/reynikman/apertonodo-homeassistant
+
+It connects directly to the `/v1/*` REST API and provides UI Config Flow, Media Browser, managed playback queues, optional wrapper `media_player` entities, and native Assist LLM tools.
+
 ## Reverse proxy
 
 To open the server from the internet, put it behind a reverse proxy with HTTPS.
