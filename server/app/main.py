@@ -282,7 +282,7 @@ def create_app(
         # P8 (FT-758): single client for application lifecycle — extension caches its `/v1/info`.
         has_client = httpx.AsyncClient() if application.state.extensions else None
         if has_client is not None:
-            use_extensions(Playable(application.state.extensions.urls, client=has_client))
+            use_extensions(Playable(application.state.extensions.urls, client=has_client, client_factory=httpx.AsyncClient))
         try:
             yield
         finally:

@@ -122,11 +122,21 @@ def genre_letters(names: list[str]) -> list[dict[str, object]]:
 
 
 async def letters(conn: asyncpg.Connection) -> list[dict[str, object]]:
-    rows = await conn.fetch(
-        "SELECT letter, count(DISTINCT artist_key) AS n FROM catalog_artists c "
-        "LEFT JOIN catalog_open_names o ON o.name = c.name "
-        "WHERE o.listed OR NOT EXISTS (SELECT 1 FROM catalog_open_names) GROUP BY letter"
+    ready_rows = await conn.fetch(
+        "WITH st AS (SELECT ready FROM catalog_alphabet_artists_state WHERE ready LIMIT 1) "
+        "SELECT st.ready, g.letter, g.n FROM st "
+        "LEFT JOIN ("
+        "  SELECT letter, count(*)::integer AS n FROM catalog_letter_artists GROUP BY letter"
+        ") g ON true"
     )
+    if ready_rows:
+        rows = [row for row in ready_rows if row["letter"] is not None]
+    else:
+        rows = await conn.fetch(
+            "SELECT letter, count(DISTINCT artist_key) AS n FROM catalog_artists c "
+            "LEFT JOIN catalog_open_names o ON o.name = c.name "
+            "WHERE o.listed OR NOT EXISTS (SELECT 1 FROM catalog_open_names) GROUP BY letter"
+        )
 
     def order(letter: str) -> tuple[int, str]:
         # Cyrillic first, then Latin, "#" at the end — like in a phonebook.
@@ -142,12 +152,28 @@ async def letter_artists(
     conn: asyncpg.Connection, letter: str, offset: int, limit: int
 ) -> tuple[list[str], int]:
     """Artists for a letter, alphabetically. An artist in three genres appears once."""
+    ready_rows = await conn.fetch(
+        "WITH st AS (SELECT ready FROM catalog_alphabet_artists_state WHERE ready LIMIT 1), "
+        "cnt AS (SELECT count(*)::integer AS total FROM catalog_letter_artists WHERE letter = $1) "
+        "SELECT cnt.total, a.name FROM st CROSS JOIN cnt "
+        "LEFT JOIN LATERAL ("
+        "  SELECT name, pos FROM catalog_letter_artists "
+        "  WHERE letter = $1 ORDER BY pos LIMIT $2 OFFSET $3"
+        ") a ON true ORDER BY a.pos",
+        letter,
+        limit,
+        offset,
+    )
+    if ready_rows:
+        total = int(ready_rows[0]["total"])
+        names = [row["name"] for row in ready_rows if row["name"] is not None]
+        return names, total
     rows = await conn.fetch(
         "SELECT name, count(*) OVER () AS total FROM ("
         "  SELECT DISTINCT ON (artist_key) artist_key, c.name FROM catalog_artists c"
         "  LEFT JOIN catalog_open_names o ON o.name = c.name"
         "  WHERE letter = $1 AND (o.listed OR NOT EXISTS (SELECT 1 FROM catalog_open_names))"
-        "  ORDER BY artist_key, popularity DESC"
+        "  ORDER BY artist_key, popularity DESC, c.name"
         ") one ORDER BY artist_key LIMIT $2 OFFSET $3",
         letter,
         limit,
@@ -166,15 +192,30 @@ async def alphabet_artists(
 ) -> tuple[list[str], int]:
     """Artists from the beginning of the alphabet. An artist in three genres appears once.
 
-    Start screen calls /v1/artists without a letter: this is the same index, only
-    without WHERE letter.
+    Start screen calls /v1/artists without a letter: reads the precomputed table
+    built on catalog publication (063_alphabet_artists_ready.sql), falling back
+    to the live join when the table has not been populated.
     """
+    ready_rows = await conn.fetch(
+        "WITH st AS (SELECT total FROM catalog_alphabet_artists_state WHERE ready LIMIT 1) "
+        "SELECT st.total, a.name FROM st "
+        "LEFT JOIN LATERAL ("
+        "  SELECT name, pos FROM catalog_alphabet_artists "
+        "  WHERE pos > $2 ORDER BY pos LIMIT $1"
+        ") a ON true ORDER BY a.pos",
+        limit,
+        offset,
+    )
+    if ready_rows:
+        total = int(ready_rows[0]["total"])
+        names = [row["name"] for row in ready_rows if row["name"] is not None]
+        return names, total
     rows = await conn.fetch(
         "SELECT name, count(*) OVER () AS total FROM ("
         "  SELECT DISTINCT ON (artist_key) artist_key, c.name FROM catalog_artists c"
         "  LEFT JOIN catalog_open_names o ON o.name = c.name"
         "  WHERE o.listed OR NOT EXISTS (SELECT 1 FROM catalog_open_names)"
-        "  ORDER BY artist_key, popularity DESC"
+        "  ORDER BY artist_key, popularity DESC, c.name"
         ") one ORDER BY artist_key LIMIT $1 OFFSET $2",
         limit,
         offset,

@@ -21,7 +21,6 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import UTC, datetime
-from itertools import groupby
 from typing import Any
 from uuid import UUID
 
@@ -164,20 +163,30 @@ class Library:
         for track in without_cover:
             track["artwork_url"] = covers.get(track["id"], "")
         fixture = self.app.state.fixture_tracks
-        # Single query per artist, matching catalog pages.
-        pending = sorted(
-            (norm(t["artist"]), i) for i, t in enumerate(tracks)
-            if not t.get("missing", False) and t["id"] not in fixture
-        )
         plays = {
             i: t["id"] in fixture and not t.get("missing", False)
             for i, t in enumerate(tracks)
         }
-        # "Playable" follows catalog page rule (`catalog.playable`).
-        for artist, group in groupby(pending, key=lambda item: item[0]):
-            indexes = [i for _artist, i in group]
-            titles = [tracks[i]["title"] for i in indexes]
-            plays.update(zip(indexes, await catalog.playable(conn, artist, titles), strict=True))
+        # Deduplicate (norm(artist), title) across the whole response and query
+        # extensions in one batched call (`catalog.playable_pairs`) instead of
+        # one sequential round-trip per distinct artist.
+        unique_pairs: list[tuple[str, str]] = []
+        by_pair: dict[tuple[str, str], list[int]] = {}
+        for i, track in enumerate(tracks):
+            if track.get("missing", False) or track["id"] in fixture:
+                continue
+            pair = (norm(track["artist"]), track["title"])
+            indexes = by_pair.get(pair)
+            if indexes is None:
+                by_pair[pair] = [i]
+                unique_pairs.append(pair)
+            else:
+                indexes.append(i)
+        if unique_pairs:
+            results = await catalog.playable_pairs(conn, unique_pairs)
+            for pair, ok in zip(unique_pairs, results, strict=True):
+                for idx in by_pair[pair]:
+                    plays[idx] = ok
         for i, track in enumerate(tracks):
             track["playable"] = plays[i]
         return tracks

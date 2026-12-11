@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -49,8 +51,29 @@ def _parse_hits(data: Any, expected_len: int) -> list[bool] | None:
     return hits
 
 
+
+
+class _BorrowedTransport(httpx.AsyncBaseTransport):
+    """Non-owning wrapper around an in-memory/custom transport so local clients never close it."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        return None
+
+
 class Playable:
-    """Track availability check across connected extensions."""
+    """Track availability check across connected extensions.
+
+    Bound to the event loop that created it (application lifespan in production).
+    Calls from background worker threads running their own event loops use a
+    short-lived local AsyncClient instead of touching the owner loop's client or
+    asyncio.Lock, preventing cross-loop RuntimeError.
+    """
 
     def __init__(
         self,
@@ -58,23 +81,45 @@ class Playable:
         *,
         client: httpx.AsyncClient,
         timeout: float = TIMEOUT_S,
+        client_factory: Callable[[], httpx.AsyncClient] | None = None,
         **kwargs: Any,
     ) -> None:
         self._urls = {name: url.rstrip("/") for name, url in urls.items()}
         self._client = client
         self._timeout = timeout
+        if client_factory is not None:
+            self._client_factory: Callable[[], httpx.AsyncClient] = client_factory
+        elif isinstance(client._transport, httpx.AsyncHTTPTransport):
+            self._client_factory = httpx.AsyncClient
+        else:
+            borrowed = _BorrowedTransport(client._transport)
+            self._client_factory = lambda: httpx.AsyncClient(transport=borrowed)
         self._info_status: dict[str, str] = {}
+        self._status_lock = threading.Lock()
         self._info_lock: asyncio.Lock | None = None
+        try:
+            self._owner_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            self._owner_loop = None
+
+    def _use_owner_client(self) -> bool:
+        loop = asyncio.get_running_loop()
+        with self._status_lock:
+            if self._owner_loop is None:
+                self._owner_loop = loop
+            return self._owner_loop is loop and not self._owner_loop.is_closed()
 
     def _get_lock(self) -> asyncio.Lock:
         if self._info_lock is None:
             self._info_lock = asyncio.Lock()
         return self._info_lock
 
-    async def _check_extension(self, name: str, url: str) -> str:
+    async def _check_extension(
+        self, client: httpx.AsyncClient, name: str, url: str
+    ) -> str:
         try:
             response = await asyncio.wait_for(
-                self._client.get(f"{url}/v1/info", timeout=self._timeout),
+                client.get(f"{url}/v1/info", timeout=self._timeout),
                 timeout=self._timeout,
             )
             if response.status_code != 200:
@@ -102,41 +147,48 @@ class Playable:
             logger.warning("extension %s info error: %s", name, type(exc).__name__)
             return STATUS_FAILED
 
-    async def _ensure_info(self) -> set[str]:
-        if len(self._info_status) == len(self._urls):
-            return set()
-        async with self._get_lock():
-            pending = [
-                (name, url)
-                for name, url in self._urls.items()
-                if name not in self._info_status
-            ]
+    async def _ensure_info(self, client: httpx.AsyncClient, *, on_owner: bool) -> set[str]:
+        with self._status_lock:
+            if len(self._info_status) == len(self._urls):
+                return set()
+
+        async def _probe_pending() -> set[str]:
+            with self._status_lock:
+                pending = [
+                    (name, url)
+                    for name, url in self._urls.items()
+                    if name not in self._info_status
+                ]
             failed: set[str] = set()
             if not pending:
                 return failed
-            statuses = await asyncio.gather(
-                *(self._check_extension(name, url) for name, url in pending)
+            results = await asyncio.gather(
+                *(self._check_extension(client, name, url) for name, url in pending)
             )
-            for (name, _), status in zip(pending, statuses, strict=True):
-                if status == STATUS_HAS:
-                    self._info_status[name] = STATUS_HAS
-                elif status == STATUS_NO_HAS:
-                    self._info_status[name] = STATUS_NO_HAS
-                else:
-                    failed.add(name)
+            with self._status_lock:
+                for (name, _), status in zip(pending, results, strict=True):
+                    if status == STATUS_FAILED:
+                        failed.add(name)
+                    else:
+                        self._info_status[name] = status
             return failed
 
+        if on_owner:
+            async with self._get_lock():
+                return await _probe_pending()
+        return await _probe_pending()
+
     async def _ask_has(
-        self, name: str, url: str, batch: list[tuple[str, str]]
+        self,
+        client: httpx.AsyncClient,
+        name: str,
+        url: str,
+        batch: list[tuple[str, str]],
     ) -> list[bool] | None:
         payload = {"pairs": [{"artist": a, "title": t} for a, t in batch]}
         try:
             response = await asyncio.wait_for(
-                self._client.post(
-                    f"{url}/v1/has",
-                    json=payload,
-                    timeout=self._timeout,
-                ),
+                client.post(f"{url}/v1/has", json=payload, timeout=self._timeout),
                 timeout=self._timeout,
             )
             if response.status_code != 200:
@@ -168,6 +220,7 @@ class Playable:
 
     async def _query_batch(
         self,
+        client: httpx.AsyncClient,
         batch: list[tuple[str, str]],
         active_exts: list[tuple[str, str]],
         has_failed_info: bool,
@@ -176,7 +229,7 @@ class Playable:
             return [has_failed_info] * len(batch)
 
         responses = await asyncio.gather(
-            *(self._ask_has(name, url, batch) for name, url in active_exts)
+            *(self._ask_has(client, name, url, batch) for name, url in active_exts)
         )
 
         batch_result: list[bool] = []
@@ -188,6 +241,49 @@ class Playable:
             else:
                 batch_result.append(False)
         return batch_result
+
+    async def _pairs_with_client(
+        self,
+        client: httpx.AsyncClient,
+        pairs: list[tuple[str, str]],
+        valid_items: list[tuple[int, tuple[str, str]]],
+        *,
+        on_owner: bool,
+    ) -> list[bool]:
+        failed_info_exts = await self._ensure_info(client, on_owner=on_owner)
+        has_failed_info = bool(failed_info_exts)
+
+        with self._status_lock:
+            active_exts = [
+                (name, url)
+                for name, url in self._urls.items()
+                if self._info_status.get(name) == STATUS_HAS
+            ]
+
+        valid_pairs = [pair for _, pair in valid_items]
+        valid_indices = [idx for idx, _ in valid_items]
+
+        batches = [
+            valid_pairs[i : i + BATCH_SIZE]
+            for i in range(0, len(valid_pairs), BATCH_SIZE)
+        ]
+
+        batch_results = await asyncio.gather(
+            *(
+                self._query_batch(client, batch, active_exts, has_failed_info)
+                for batch in batches
+            )
+        )
+
+        valid_results: list[bool] = []
+        for batch_res in batch_results:
+            valid_results.extend(batch_res)
+
+        results = [False] * len(pairs)
+        for idx, res in zip(valid_indices, valid_results, strict=True):
+            results[idx] = res
+
+        return results
 
     async def pairs(self, pairs: list[tuple[str, str]]) -> list[bool]:
         """Check (artist, title) pairs, returning a list of bools in the same order."""
@@ -202,39 +298,14 @@ class Playable:
         if not valid_items:
             return [False] * len(pairs)
 
-        failed_info_exts = await self._ensure_info()
-        has_failed_info = bool(failed_info_exts)
-
-        active_exts = [
-            (name, url)
-            for name, url in self._urls.items()
-            if self._info_status.get(name) == STATUS_HAS
-        ]
-
-        valid_pairs = [pair for _, pair in valid_items]
-        valid_indices = [idx for idx, _ in valid_items]
-
-        batches = [
-            valid_pairs[i : i + BATCH_SIZE]
-            for i in range(0, len(valid_pairs), BATCH_SIZE)
-        ]
-
-        batch_results = await asyncio.gather(
-            *(
-                self._query_batch(batch, active_exts, has_failed_info)
-                for batch in batches
+        if self._use_owner_client():
+            return await self._pairs_with_client(
+                self._client, pairs, valid_items, on_owner=True
             )
-        )
-
-        valid_results: list[bool] = []
-        for batch_res in batch_results:
-            valid_results.extend(batch_res)
-
-        results = [False] * len(pairs)
-        for idx, res in zip(valid_indices, valid_results, strict=True):
-            results[idx] = res
-
-        return results
+        async with self._client_factory() as local_client:
+            return await self._pairs_with_client(
+                local_client, pairs, valid_items, on_owner=False
+            )
 
     async def playable(self, artist: str, titles: list[str]) -> list[bool]:
         """Check tracks of a single artist."""
