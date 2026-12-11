@@ -19,7 +19,7 @@ The list of extensions: [github.com/apertono/extensions](https://github.com/aper
 
 ## Status: beta
 
-Version 0.9.4 is a beta (a GitHub pre-release). What works: search in the catalog,
+Version 0.9.5 is a beta (a GitHub pre-release). What works: search in the catalog,
 Play, your music folder, extensions, accounts, playlists and history.
 
 Not ready yet:
