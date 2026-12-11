@@ -30,7 +30,7 @@ NAME="${2:-}"
 
 BASE="docker-compose.yml"
 REPO="${APERTONO_EXTENSIONS_REPO:-https://github.com/apertono/extensions}"
-REF="${APERTONO_EXTENSIONS_REF:-v0.9.2-beta}"
+REF="${APERTONO_EXTENSIONS_REF:-v0.9.3-beta}"
 SRC="${APERTONO_EXTENSIONS_SRC:-}"
 
 usage() { echo "usage: extension.sh [--dry-run] [--no-up] add|remove <name> | list" >&2; exit 2; }
