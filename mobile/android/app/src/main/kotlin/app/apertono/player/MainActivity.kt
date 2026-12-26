@@ -27,10 +27,14 @@ import kotlin.concurrent.thread
 class MainActivity : AudioServiceActivity() {
     companion object {
         private const val PERMISSION_REQUEST_MEDIA = 1001
+        private const val PERMISSION_REQUEST_LOCAL_NETWORK = 1002
+        private const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+        private const val API_LEVEL_LOCAL_NETWORK = 37
     }
 
     private var openChannel: MethodChannel? = null
     private var pendingMediaResult: MethodChannel.Result? = null
+    private var pendingLocalNetworkResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -57,6 +61,8 @@ class MainActivity : AudioServiceActivity() {
                         openUrl(call.arguments as? String)
                         result.success(null)
                     }
+                    "localNetworkAccess" -> result.success(checkLocalNetworkAccess())
+                    "requestLocalNetwork" -> requestLocalNetworkAccess(result)
                     else -> result.notImplemented()
                 }
             }
@@ -240,6 +246,37 @@ class MainActivity : AudioServiceActivity() {
         ActivityCompat.requestPermissions(this, arrayOf(permission), PERMISSION_REQUEST_MEDIA)
     }
 
+    private fun checkLocalNetworkAccess(): String {
+        if (Build.VERSION.SDK_INT < API_LEVEL_LOCAL_NETWORK) {
+            return "granted"
+        }
+        return if (ContextCompat.checkSelfPermission(this, PERMISSION_ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) {
+            "granted"
+        } else {
+            "denied"
+        }
+    }
+
+    private fun requestLocalNetworkAccess(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < API_LEVEL_LOCAL_NETWORK) {
+            result.success("granted")
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, PERMISSION_ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) {
+            result.success("granted")
+            return
+        }
+        pendingLocalNetworkResult?.let {
+            try { it.success("denied") } catch (_: Exception) {}
+        }
+        pendingLocalNetworkResult = result
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(PERMISSION_ACCESS_LOCAL_NETWORK),
+            PERMISSION_REQUEST_LOCAL_NETWORK
+        )
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -255,6 +292,23 @@ class MainActivity : AudioServiceActivity() {
                 result.success("granted")
             } else {
                 val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(this, permission)
+                if (!showRationale) {
+                    result.success("denied_forever")
+                } else {
+                    result.success("denied")
+                }
+            }
+        } else if (requestCode == PERMISSION_REQUEST_LOCAL_NETWORK) {
+            val result = pendingLocalNetworkResult ?: return
+            pendingLocalNetworkResult = null
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                result.success("granted")
+            } else {
+                val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                    this,
+                    PERMISSION_ACCESS_LOCAL_NETWORK
+                )
                 if (!showRationale) {
                     result.success("denied_forever")
                 } else {

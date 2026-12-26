@@ -97,29 +97,87 @@ def test_no_endpoint_stays_open_by_accident() -> None:
     for route in _flat(app.routes):
         path = str(getattr(route, "path", ""))
         methods = set(getattr(route, "methods", None) or {"GET"})
-        # Intentionally open: smoke, login (client has no shared key), and three
-        # /admin page files with no data (FT-699). List here is independent, not
-        # from guard.py: otherwise the guard would agree with any edit to the lock.
+        # Intentionally open: smoke, login/claim (client has no shared key),
+        # /admin static files (FT-699), and /app static PWA shell (no data).
+        # List here is independent, not from guard.py: otherwise the guard
+        # would agree with any edit to the lock.
         if not path or path in (
             "/v1/health",
             "/v1/auth/login",
             "/v1/auth/claim",
+            "/v1/auth/web-refresh",
+            "/v1/auth/web-logout",
             "/admin",
             "/admin/",
             "/admin/admin.css",
             "/admin/admin.js",
+            "/app",
+            "/app/",
+            "/app/manifest.webmanifest",
+            "/app/sw.js",
+            "/app/icon.svg",
+            "/app/icon-maskable.svg",
+            "/app/icons.js",
+            "/app/genres/alternative-v1.jpg",
+            "/app/genres/books-v1.jpg",
+            "/app/genres/classical-v1.jpg",
+            "/app/genres/electronic-v1.jpg",
+            "/app/genres/hip-hop-v1.jpg",
+            "/app/genres/jazz-v1.jpg",
+            "/app/genres/metal-v1.jpg",
+            "/app/genres/podcasts-v1.jpg",
+            "/app/genres/pop-v1.jpg",
+            "/app/genres/reggae-v1.jpg",
+            "/app/genres/rnb-v1.jpg",
+            "/app/genres/rock-v1.jpg",
+            "/app/app.css",
+            "/app/catalog.css",
+            "/app/library.css",
+            "/app/media.css",
+            "/app/dom.js",
+            "/app/i18n.js",
+            "/app/api.js",
+            "/app/player.js",
+            "/app/media.js",
+            "/app/auth.js",
+            "/app/catalog.js",
+            "/app/library.js",
+            "/app/settings.js",
+            "/app/views.js",
+            "/app/app.js",
+            "/app/fonts/onest-400-v1.ttf",
+            "/app/fonts/onest-500-v1.ttf",
+            "/app/fonts/onest-600-v1.ttf",
+            "/app/fonts/onest-700-v1.ttf",
+            "/app/fonts/jetbrains-mono-500-v1.ttf",
         ):
             continue
         # Parameter value does not matter: lock responds before route handler.
         probe = "/".join("x" if part.startswith("{") else part for part in path.split("/"))
         method = "GET" if "GET" in methods else sorted(methods)[0]
+        if path == "/rest/{name}":
+            sub = client.get("/rest/ping", params={"f": "json"})
+            assert sub.status_code == 200
+            envelope = sub.json()["subsonic-response"]
+            assert envelope["status"] == "failed"
+            assert envelope["error"]["code"] == 10
+            assert set(envelope) == {"status", "version", "type", "serverVersion", "openSubsonic", "error"}
+            checked.append("/rest/ping")
+            continue
         response = client.request(method, probe)
         assert response.status_code == 401, f"{method} {probe} is open without key"
         checked.append(probe)
     assert len(checked) >= 6, f"too few paths checked: {checked}"
     # FastAPI 0.141 nests included routers (`include_router`):
     # flat traversal of `app.routes` missed them, silently skipping the test.
-    for path in ("/v1/favorites", "/v1/playlists/x/order", "/v1/history", "/v1/admin/users"):
+    for path in (
+        "/v1/favorites",
+        "/v1/playlists/x/order",
+        "/v1/history",
+        "/v1/admin/users",
+        "/v1/auth/subsonic-keys",
+        "/rest/ping",
+    ):
         assert path in checked, f"{path} was not checked: {checked}"
 
 

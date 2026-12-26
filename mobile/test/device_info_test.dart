@@ -108,4 +108,54 @@ void main() {
       contains('DeviceInfo.load()'),
     );
   });
+
+  test(
+    'local network detection and Android 17 runtime permission request',
+    () async {
+      expect(DeviceInfo.isLocalServerUrl('http://192.168.1.211:18088'), isTrue);
+      expect(DeviceInfo.isLocalServerUrl('http://10.0.0.5:8080'), isTrue);
+      expect(DeviceInfo.isLocalServerUrl('http://172.16.0.10'), isTrue);
+      expect(DeviceInfo.isLocalServerUrl('http://apertonodo.local'), isTrue);
+      expect(
+        DeviceInfo.isLocalServerUrl('https://apertonodo.example.com'),
+        isFalse,
+      );
+
+      DeviceInfo.testIsAndroid = true;
+      var requested = 0;
+      answer((call) {
+        if (call.method == 'requestLocalNetwork') {
+          requested += 1;
+          return 'granted';
+        }
+        return null;
+      });
+
+      // Public domain must NOT trigger runtime local-network prompt
+      expect(
+        await DeviceInfo.ensureLocalNetworkAccess(
+          'https://apertonodo.example.com',
+        ),
+        'granted',
+      );
+      expect(requested, 0);
+
+      // LAN IP triggers requestLocalNetwork on Android 17+ bridge
+      expect(
+        await DeviceInfo.ensureLocalNetworkAccess('http://192.168.1.211:18088'),
+        'granted',
+      );
+      expect(requested, 1);
+
+      final activity = File(
+        'android/app/src/main/kotlin/app/apertono/player/MainActivity.kt',
+      ).readAsStringSync();
+      expect(activity, contains('ACCESS_LOCAL_NETWORK'));
+      expect(activity, contains('requestLocalNetwork'));
+      final manifest = File(
+        'android/app/src/main/AndroidManifest.xml',
+      ).readAsStringSync();
+      expect(manifest, contains('android.permission.ACCESS_LOCAL_NETWORK'));
+    },
+  );
 }

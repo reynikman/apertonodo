@@ -15,20 +15,23 @@ The list of extensions: [github.com/apertono/extensions](https://github.com/aper
 - **Extensions.** Where the music comes from is decided by small separate services.
   Three come with the install: `folder` (your music folder), `archive` (Internet Archive) and
   `lyrics` (LRCLIB lyrics). More extensions, including source extensions: https://github.com/apertono/extensions
-- **Accounts.** Every person has a name and a password. No ads, no telemetry.
+- **Accounts.** Every person has a name and a password. No ads, no third-party analytics or tracking.
+- **Web, Desktop & OpenSubsonic.** Built-in Web / PWA player at `/app/` with persistent sessions, M3U8/XSPF playlist export, and optional privacy-safe client error reports (`POST /v1/reports`), thin Tauri v2 desktop wrapper (`desktop/`, `v0.1.0` for macOS & Windows with `/v1/health` pre-check, cancelable connect, local diagnostic log, and macOS Local Network helper), and OpenSubsonic API at `/rest/`.
 
-## Status: beta
+## Status: v0.1.0 (pre-1.0)
 
-Version 0.9.5 is a beta (a GitHub pre-release). What works: search in the catalog,
-Play, your music folder, extensions, accounts, playlists and history.
+Version `0.1.0` (server `0.1.0`, Desktop `0.1.0`, Android APK `0.9.0+2` — see
+[docs/release-notes-0.1.0.md](docs/release-notes-0.1.0.md)) is running in production.
+What works: catalog search, Play, your music folder, extensions, accounts, playlists,
+M3U8/XSPF export, local dislike blacklist, history, podcasts, audiobooks, built-in
+Web / PWA player (`/app/`), Desktop app (`desktop/`), and OpenSubsonic API (`/rest/`).
 
-Not ready yet:
+Not ready yet for `1.0`:
 
-- Automatic update of the app works only from this version on: older builds do not look for updates.
-- iPhone app: coming later. For now Android only.
+- iPhone native app: coming later (for now use Android, Web / PWA `/app/`, or an OpenSubsonic client like Amperfy).
 - Extensions are added on the server, not from the app: `./scripts/extension.sh add <name>`.
-- Search ranking is sometimes inaccurate.
-- The week-long listening test has not been passed yet.
+- Search ranking on very broad queries is still being tuned.
+- Non-code `1.0` gates: multi-week listening test, 5–10 Android phone models, and fresh third-party install.
 
 ## Requirements
 

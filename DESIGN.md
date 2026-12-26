@@ -21,9 +21,19 @@ colors:
   shadow: "#00000099"
   progressTrack: "#1B1F26"
   scrim: "#000000"
+  scrimSoft: "#07090C66"
+  scrimStrong: "#07090CE0"
   inkOnLight: "#000000DD"
   cardGradient: ["#12161C", "#0A0D12"]
   navGradient: ["#13171D", "#0B0E13"]
+  avatarTone0: "#733926"
+  avatarTone1: "#737326"
+  avatarTone2: "#2D7326"
+  avatarTone3: "#267360"
+  avatarTone4: "#265373"
+  avatarTone5: "#332673"
+  avatarTone6: "#6C2673"
+  avatarTone7: "#732640"
 typography:
   sans: Onest
   mono: JetBrains Mono
@@ -55,15 +65,16 @@ spacing:
 # DESIGN.md — how Apertono looks
 
 The general style of the app, so that the next screen is built by the rules and not "like the neighbouring one was done".
-It describes what is in the code after steps 1–8 of phase P4 (01.10.2026), with numbers. Steps 6–8 (artist, "Library",
-player — FT-486, FT-487, FT-489) were still being merged on that date.
+It describes the **Dark Obsidian 2.0** tokens shared across the Android app (`mobile/lib/theme.dart`),
+the built-in Web / PWA player (`/app/`), and the Desktop wrapper (`desktop/`, server picker `#07090C`).
+All P4 screens (steps 1–8) are merged and live.
 
 - **The source of truth is the code:** colors, fonts, radii and text styles live only in `mobile/lib/theme.dart`
   (`FlowtuneColors`, `FlowtuneFonts`, `FlowtuneRadii`, `FlowtuneText`, `flowtuneTheme()`). If this file and the code
   diverge, the code is right; fix the file in the same MR.
 - **Visual reference** — the owner's OpenDesign export "Dark Obsidian 2.0" (kept in the owner's local design folder,
   not in git) and the reference snapshots `mobile/test/goldens/*_360.png`, `*_412.png`. Owner decisions — `plan/decisions/`
-  (Р-A27…A34, Р-A39…A41). The export outranks `docs/ui-ux-direction.md` (Р-A27).
+  (Р-A27…A34, Р-A39…A41). The OpenDesign export is the visual authority (Р-A27).
 - **A new rule** (color, size, component) appears like this: owner decision → token in `theme.dart` → a line
   here. Not the other way round.
 
@@ -213,3 +224,16 @@ Recorded so they are not copied into a new screen; fix in a separate card.
 - The heart in a song row when "in favorites" is amber, while in the player header and on Home it is white.
 - Rows of different lists are built separately, not as one `TrackTile`: "Recent" on Home (cover 44, title
   14.5), the artist's "Popular" (cover 56, no heart), the player queue.
+
+## Web & Desktop (Spotify ergonomics × Dark Obsidian 2.0)
+
+Web (`/app/`) and Desktop (`org.apertono.desktop`, Tauri v2 wrapper for macOS and Windows) share one adaptive shell built on the exact **Dark Obsidian 2.0** palette above:
+
+- **Desktop 4-zone island layout (`≥ 900 px`):**
+  - Top Bar (`56 px`) on `#07090C`: Apertono `aβ` mark, Back/Forward history controls, Home button, global search pill with inline Browse button (`#/browse`), and Settings button.
+  - Three rounded island panels (`#0E1217`, `1px solid border`, radius `14 px`, `8 px` gutter): collapsible **Library** panel on the left (`compact 76 px` / `expanded 256 px` / `wide 320 px`), **Main Stage** in the center, and toggleable **Now Playing / Queue** panel on the right (`320–340 px`, overlay on `900–1099 px`).
+  - Bottom **Player Bar** (`76 px`) on `#07090C`: track metadata + heart on the left, centered transport (`#E5A93B` Play/Pause circle with `#07090C` icon, contrast ≥ 9:1) + seek bar with `JetBrains Mono` timestamps, speed/panel/volume controls on the right.
+- **Adaptive breakpoints:** `< 900 px` mobile layout (floating Tab Bar + mini-player + fullscreen drawer); `900–1099 px` compact left + overlay right; `1100–1279 px` compact left when right is open, expanded when right is closed; `1280–1439 px` expanded left + inline right; `≥ 1440 px` all left panel sizes + inline right. User panel preference is never overwritten by temporary window resizing.
+- **Media & fallbacks:** 10 music genres plus Podcasts and Audiobooks use versioned Unsplash photography (`genres/*-v1.jpg`) with `scrimSoft`/`scrimStrong` gradient legibility overlays; the remaining 13 music genres use clean obsidian fallback cards. Missing covers and artist photos use deterministic `ArtistSquare` (`avatarTone0..7` + `Onest` initials).
+- **CoverGlow on Web/Desktop:** rendered strictly in the Now Playing panel via a blurred duplicate `<img>` attached only after successful cover load, clipped inside the cover stage, disabled when the panel is hidden, with zero inline `style=` attributes (`style-src 'self'`).
+

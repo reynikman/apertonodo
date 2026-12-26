@@ -12,7 +12,7 @@ resolve_tool() {
       return 0
     fi
   done
-  for bin_dir in /usr/lib/postgresql/*/bin; do
+  for bin_dir in /usr/lib/postgresql/17/bin /usr/lib/postgresql/16/bin /usr/lib/postgresql/15/bin /usr/lib/postgresql/*/bin; do
     if [ -x "$bin_dir/$name" ]; then
       printf '%s\n' "$bin_dir/$name"
       return 0
@@ -21,31 +21,96 @@ resolve_tool() {
   return 1
 }
 
-# Personal data: everything a restore must bring back. Tables not introduced yet are skipped.
-PERSONAL='users user_tokens user_invites tracks favorites playlists playlist_items listens playback_sessions song_identity edition_preference song_alias source_usage user_pins imports play_failures downloads news_follows news_channels news_curated_pref problem_reports ratings history_pause scrobble_accounts play_reports play_deliveries lastfm_pending podcast_subscriptions podcast_progress books book_parts book_shelf book_position'
+sha256_file() {
+  target=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{print $1}'
+    return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{print $1}'
+    return 0
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$target" | awk '{print $NF}'
+    return 0
+  fi
+  fail 'No SHA-256 tool available (need sha256sum, shasum, or openssl)'
+}
+
+# Personal data + issued OpenSubsonic catalog IDs: everything a restore must bring back.
+# Tables not introduced yet are skipped.
+PERSONAL='users user_tokens web_media_tickets web_refresh_sessions web_access_tokens user_invites tracks favorites playlists playlist_items listens playback_sessions song_identity edition_preference song_alias source_usage user_pins imports play_failures downloads news_follows news_channels news_curated_pref problem_reports ratings history_pause scrobble_accounts play_reports play_deliveries lastfm_pending podcast_subscriptions podcast_progress books book_parts book_shelf book_position subsonic_api_keys subsonic_scrobbles subsonic_catalog_ids'
 
 psql_value() { "$PSQL" -X -qAt -v ON_ERROR_STOP=1 -d "$database_url" -c "$1"; }
 
-read_counts() {
-  result=
+table_exists() {
+  tbl=$1
+  if ! exists=$(psql_value "SELECT to_regclass('public.$tbl') IS NOT NULL"); then
+    fail "Failed to verify table $tbl"
+  fi
+  [ "$exists" = t ]
+}
+
+read_counts_and_total() {
+  counts_result=
+  total_rows=0
   for table in $PERSONAL; do
-    if ! exists=$(psql_value "SELECT to_regclass('public.$table') IS NOT NULL"); then
-      fail "Failed to verify table $table"
+    if table_exists "$table"; then
+      if ! rows=$(psql_value "SELECT count(*) FROM public.$table"); then
+        fail "Failed to read table $table"
+      fi
+      case "$rows" in ''|*[!0-9]*) fail "Invalid row count in $table" ;; esac
+      total_rows=$((total_rows + rows))
+      if [ -n "$counts_result" ]; then counts_result="$counts_result,"; fi
+      counts_result="$counts_result\"$table\":$rows"
     fi
-    case "$exists" in
-      t)
-        if ! rows=$(psql_value "SELECT count(*) FROM public.$table"); then
-          fail "Failed to read table $table"
-        fi
-        case "$rows" in ''|*[!0-9]*) fail "Invalid row count in $table" ;; esac
-        if [ -n "$result" ]; then result="$result,"; fi
-        result="$result\"$table\":$rows"
-        ;;
-      f) ;;
-      *) fail "Failed to determine presence of table $table" ;;
-    esac
   done
-  printf '%s\n' "$result"
+}
+
+append_integrity() {
+  key=$1
+  sql=$2
+  if ! val=$(psql_value "$sql"); then
+    fail "Failed to run integrity check $key"
+  fi
+  case "$val" in ''|*[!0-9]*) fail "Invalid integrity count for $key" ;; esac
+  if [ -n "$integrity_result" ]; then integrity_result="$integrity_result,"; fi
+  integrity_result="$integrity_result\"$key\":$val"
+}
+
+read_integrity() {
+  integrity_result=
+  if table_exists subsonic_api_keys && table_exists users; then
+    append_integrity fk_subsonic_api_keys_users \
+      "SELECT count(*) FROM public.subsonic_api_keys k JOIN public.users u ON u.id = k.user_id"
+  fi
+  if table_exists subsonic_scrobbles && table_exists users; then
+    append_integrity fk_subsonic_scrobbles_users \
+      "SELECT count(*) FROM public.subsonic_scrobbles s JOIN public.users u ON u.id = s.user_id"
+  fi
+  if table_exists web_media_tickets && table_exists users && table_exists user_tokens; then
+    append_integrity fk_web_media_tickets_parent \
+      "SELECT count(*) FROM public.web_media_tickets t JOIN public.users u ON u.id = t.user_id JOIN public.user_tokens ut ON ut.token_hash = t.parent_token_hash"
+  fi
+  if table_exists web_refresh_sessions && table_exists users && table_exists user_tokens; then
+    append_integrity fk_web_refresh_sessions_parent \
+      "SELECT count(*) FROM public.web_refresh_sessions s JOIN public.users u ON u.id = s.user_id JOIN public.user_tokens ut ON ut.token_hash = s.parent_token_hash"
+  fi
+  if table_exists web_access_tokens && table_exists users && table_exists web_refresh_sessions && table_exists user_tokens; then
+    append_integrity fk_web_access_tokens_chain \
+      "SELECT count(*) FROM public.web_access_tokens a JOIN public.users u ON u.id = a.user_id JOIN public.web_refresh_sessions s ON s.session_hash = a.session_hash JOIN public.user_tokens ut ON ut.token_hash = a.parent_token_hash"
+  fi
+}
+
+read_subsonic_catalog_ids_digest() {
+  if table_exists subsonic_catalog_ids; then
+    if ! catalog_ids_digest=$(psql_value "SELECT COALESCE(md5(string_agg(kind || ':' || id::text || ':' || artist_key || ':' || album_key || ':' || title_key || ':' || canonical_key, E'\n' ORDER BY kind, id)), 'empty') FROM public.subsonic_catalog_ids"); then
+      fail 'Failed to compute subsonic_catalog_ids digest'
+    fi
+  else
+    catalog_ids_digest='absent'
+  fi
 }
 
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
@@ -68,9 +133,16 @@ case "$directory" in /*) absolute_directory=$directory ;; *) absolute_directory=
 PG_DUMP=$(resolve_tool pg_dump) || fail 'pg_dump not found'
 PSQL=$(resolve_tool psql) || fail 'psql not found'
 if ! source_db_json=$(psql_value 'SELECT to_json(current_database())'); then fail 'Failed to read database name'; fi
-counts=$(read_counts)
+read_counts_and_total
+read_integrity
+read_subsonic_catalog_ids_digest
+
 temporary=
-cleanup() { if [ -n "$temporary" ]; then rm -f "$temporary"; fi; }
+manifest_tmp=
+cleanup() {
+  if [ -n "$temporary" ]; then rm -f "$temporary"; fi
+  if [ -n "$manifest_tmp" ]; then rm -f "$manifest_tmp"; fi
+}
 trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
@@ -78,7 +150,8 @@ while :; do
   temporary=$(mktemp "$directory/.flowtune-backup.XXXXXX") || fail 'Failed to create temporary file in archive directory'
   suffix=${temporary##*.flowtune-backup.}
   archive="$absolute_directory/flowtune-backup-$suffix.dump"
-  if [ ! -e "$archive" ] && [ ! -L "$archive" ]; then break; fi
+  manifest="$archive.manifest.json"
+  if [ ! -e "$archive" ] && [ ! -L "$archive" ] && [ ! -e "$manifest" ] && [ ! -L "$manifest" ]; then break; fi
   rm -f "$temporary"
   temporary=
 done
@@ -113,8 +186,36 @@ if ! "$PG_DUMP" \
   fail 'pg_dump failed with error'
 fi
 chmod 600 "$temporary"
+archive_sha256=$(sha256_file "$temporary")
+case "$archive_sha256" in
+  ''|*[!0-9a-fA-F]*) fail 'Failed to compute archive SHA-256' ;;
+esac
+
+archive_base=$(basename "$archive")
+archive_base_json=$(json_escape "$archive_base")
+manifest_tmp=$(mktemp "$directory/.flowtune-manifest.XXXXXX") || fail 'Failed to create temporary manifest file'
+cat >"$manifest_tmp" <<EOF
+{
+  "format_version": 1,
+  "archive": "$archive_base_json",
+  "archive_sha256": "$archive_sha256",
+  "source_db": $source_db_json,
+  "total_rows": $total_rows,
+  "subsonic_catalog_ids_digest": "$catalog_ids_digest",
+  "counts": {$counts_result},
+  "integrity": {$integrity_result}
+}
+EOF
+chmod 600 "$manifest_tmp"
+
 archive_json=$(json_escape "$archive")
+manifest_json=$(json_escape "$manifest")
 mv -n "$temporary" "$archive"
 [ ! -e "$temporary" ] || fail 'Failed to publish archive without overwriting existing file'
 temporary=
-printf '{"status":"completed","archive":"%s","source_db":%s,"counts":{%s}}\n' "$archive_json" "$source_db_json" "$counts"
+mv -n "$manifest_tmp" "$manifest"
+[ ! -e "$manifest_tmp" ] || fail 'Failed to publish manifest without overwriting existing file'
+manifest_tmp=
+
+printf '{"status":"completed","archive":"%s","manifest":"%s","archive_sha256":"%s","source_db":%s,"total_rows":%s,"subsonic_catalog_ids_digest":"%s","counts":{%s},"integrity":{%s}}\n' \
+  "$archive_json" "$manifest_json" "$archive_sha256" "$source_db_json" "$total_rows" "$catalog_ids_digest" "$counts_result" "$integrity_result"

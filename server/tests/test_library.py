@@ -619,6 +619,12 @@ def test_without_database_every_route_says_unavailable() -> None:
         assert response.json() == {"status": "library_unavailable"}
 
 
+def test_favorites_rejects_invalid_filter_or_sort() -> None:
+    client = _client(None)
+    for params in ({"min_stars": 0}, {"min_stars": 6}, {"sort": "invalid"}):
+        assert client.get("/v1/favorites", params=params).status_code == 422, params
+
+
 @pytest.mark.real_auth
 def test_missing_credentials_do_not_open_user_database(monkeypatch: pytest.MonkeyPatch) -> None:
     # A bearer alone must reach the database since FT-049 (the new app has no

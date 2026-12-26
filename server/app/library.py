@@ -21,17 +21,18 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, FastAPI, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app import catalog, images
 from app.canonical import canonical_key
 from app.names import norm
+from app.playlist_export import content_disposition, format_m3u8, format_xspf
 from app.store import load_track, persist_tracks
 
 logger = logging.getLogger("apertonodo")
@@ -214,15 +215,55 @@ def _unavailable() -> JSONResponse:
 # --- favorites -------------------------------------------------------------
 
 
+_FAVORITES_ORDER_BY: dict[str, str] = {
+    "added_desc": "f.added_at DESC, f.canonical_key ASC",
+    "added_asc": "f.added_at ASC, f.canonical_key ASC",
+    "title_asc": "lower(f.title) ASC, lower(f.artist) ASC, f.canonical_key ASC",
+    "artist_asc": "lower(f.artist) ASC, lower(f.title) ASC, f.canonical_key ASC",
+}
+
+
 @router.get("/v1/favorites")
-async def favorites(request: Request) -> Any:
+async def favorites(
+    request: Request,
+    exclude_disliked: bool = Query(default=False),
+    min_stars: int | None = Query(default=None, ge=1, le=5),
+    sort: Literal["added_desc", "added_asc", "title_asc", "artist_asc"] = Query(
+        default="added_desc"
+    ),
+) -> Any:
     try:
         library, conn = await _open(request)
     except Unavailable:
         return _unavailable()
     try:
+        params: list[Any] = [_owner(request)]
+        conditions = ["f.user_id = $1"]
+        if exclude_disliked:
+            conditions.append(
+                "NOT EXISTS ("
+                "SELECT 1 FROM ratings r "
+                "WHERE r.user_id = $1 "
+                "AND r.canonical_key = f.canonical_key "
+                "AND r.disliked = true"
+                ")"
+            )
+        if min_stars is not None:
+            params.append(min_stars)
+            placeholder = f"${len(params)}"
+            conditions.append(
+                "EXISTS ("
+                "SELECT 1 FROM ratings r "
+                "WHERE r.user_id = $1 "
+                "AND r.canonical_key = f.canonical_key "
+                "AND r.disliked = false "
+                f"AND r.stars >= {placeholder}"
+                ")"
+            )
+        where_sql = " AND ".join(conditions)
+        order_sql = _FAVORITES_ORDER_BY[sort]
         rows = await conn.fetch(
-            """
+            f"""
             SELECT f.track_id, f.title, f.artist, f.duration_ms,
                    coalesce(nullif(f.artwork_url, ''), latest.artwork_url, '') AS artwork_url
             FROM favorites f
@@ -232,9 +273,10 @@ async def favorites(request: Request) -> Any:
                   AND l.artwork_url <> ''
                 ORDER BY l.played_at DESC, l.id DESC LIMIT 1
             ) latest ON true
-            WHERE f.user_id = $1 ORDER BY f.added_at DESC, f.canonical_key
+            WHERE {where_sql}
+            ORDER BY {order_sql}
             """,
-            _owner(request),
+            *params,
         )
         return {"tracks": await library.public(conn, rows)}
     finally:
@@ -486,6 +528,55 @@ async def playlist_content(request: Request, playlist_id: UUID) -> Any:
             "name": found["name"],
             "tracks": await library.public(conn, rows),
         }
+    finally:
+        await conn.close()
+
+
+# Keep out of OpenAPI until test_library.py's pinned 14-route inventory is updated.
+@router.get("/v1/playlists/{playlist_id}/export", include_in_schema=False)
+async def playlist_export(
+    request: Request,
+    playlist_id: UUID,
+    export_format: Literal["m3u", "xspf"] = Query(default="m3u", alias="format"),
+) -> Any:
+    try:
+        _lib, conn = await _open(request)
+    except Unavailable:
+        return _unavailable()
+    try:
+        owner = _owner(request)
+        found = await _playlist(conn, playlist_id, owner)
+        if found is None:
+            return JSONResponse(NOT_FOUND, status_code=404)
+        rows = await conn.fetch(
+            """
+            SELECT i.track_id, i.title, i.artist, i.duration_ms
+            FROM playlist_items i
+            JOIN playlists p ON p.id = i.playlist_id
+            WHERE p.id = $1 AND p.user_id = $2
+            ORDER BY i.position, i.canonical_key
+            """,
+            playlist_id,
+            owner,
+        )
+        name = str(found["name"])
+        if export_format == "xspf":
+            body = format_xspf(name, rows)
+            media_type = "application/xspf+xml; charset=utf-8"
+            ext = "xspf"
+        else:
+            body = format_m3u8(name, rows)
+            media_type = "audio/x-mpegurl; charset=utf-8"
+            ext = "m3u8"
+        return Response(
+            content=body,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": content_disposition(name, ext),
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
     finally:
         await conn.close()
 

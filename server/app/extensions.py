@@ -117,8 +117,53 @@ class Extensions:
             )
             response.raise_for_status()
 
-    def fetch_file(self, name: str, file_id: str, dest: Path) -> str:
-        """Entire file streamed to disk, not memory. Synchronous: called from worker thread. Return Content-Type."""
+    def failed_sync(
+        self,
+        name: str,
+        file_id: str,
+        reason: str,
+        *,
+        file_version: str | None = None,
+    ) -> bool:
+        url = self.urls.get(name)
+        if not url:
+            return False
+        payload: dict[str, Any] = {
+            "id": file_id,
+            "reason": reason,
+            "file_version": file_version,
+        }
+        try:
+            with httpx.Client(timeout=httpx.Timeout(CALL_READ_S, connect=CONNECT_S)) as client:
+                response = client.post(f"{url}/v1/failed", json=payload)
+            return 200 <= response.status_code < 300
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("extension %s: failed_sync error: %s", name, type(exc).__name__)
+            return False
+
+    def unquarantine_sync(
+        self,
+        name: str,
+        file_id: str,
+        *,
+        file_version: str | None = None,
+    ) -> bool:
+        url = self.urls.get(name)
+        if not url:
+            return False
+        payload: dict[str, Any] = {"id": file_id, "file_version": file_version}
+        try:
+            with httpx.Client(timeout=httpx.Timeout(CALL_READ_S, connect=CONNECT_S)) as client:
+                response = client.post(f"{url}/v1/unquarantine", json=payload)
+            return 200 <= response.status_code < 300
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("extension %s: unquarantine_sync error: %s", name, type(exc).__name__)
+            return False
+
+    def fetch_file_with_version(
+        self, name: str, file_id: str, dest: Path
+    ) -> tuple[str, str | None]:
+        """Entire file streamed to disk. Return `(Content-Type, X-Apertono-File-Version)`."""
         timeout = httpx.Timeout(STREAM_READ_S, connect=CONNECT_S)
         try:
             with httpx.Client(timeout=timeout) as client, client.stream(
@@ -128,10 +173,15 @@ class Extensions:
                 with dest.open("wb") as out:
                     for chunk in response.iter_raw():
                         out.write(chunk)
-                return response.headers.get("content-type", "")
+                raw_version = response.headers.get("x-apertono-file-version", "").strip()
+                return response.headers.get("content-type", ""), (raw_version or None)
         except BaseException:
             dest.unlink(missing_ok=True)
             raise
+
+    def fetch_file(self, name: str, file_id: str, dest: Path) -> str:
+        """Entire file streamed to disk, not memory. Synchronous: called from worker thread. Return Content-Type."""
+        return self.fetch_file_with_version(name, file_id, dest)[0]
 
     def cover(self, artist: str, title: str) -> bytes | None:
         """Album cover from the first extension with `cover` feature. Synchronous: called from image thread.

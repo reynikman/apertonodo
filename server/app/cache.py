@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import errno
 import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
+import threading
 from typing import Any
+import uuid
 
 logger = logging.getLogger("apertonodo")
+
+_MANAGED_CACHE_RE = re.compile(r"^[0-9a-f]{64}\.[A-Za-z0-9]{1,16}$")
+_MANAGED_PART_RE = re.compile(
+    r"^[0-9a-f]{64}\.[A-Za-z0-9]{1,16}(?:\.[0-9a-f]{32})?\.part$"
+)
 
 
 @dataclass
@@ -173,25 +182,72 @@ def reconcile_cache(
 
 
 class StreamCache:
-    def __init__(self, root: Path, quota_bytes: int | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        quota_bytes: int | None = None,
+        *,
+        evict_on_enospc: bool | None = None,
+    ) -> None:
         self.root = root
         self.quota_bytes = quota_bytes
         self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._active_dests: set[Path] = set()
+        self._active_dest_counts: dict[Path, int] = {}
+        self._active_parts: set[Path] = set()
+        self.no_space_count: int = 0
+        self.last_no_space_at: datetime | None = None
+        self.evict_on_enospc: bool = (
+            (quota_bytes is not None) if evict_on_enospc is None else bool(evict_on_enospc)
+        )
 
     def put(self, source: Path, keep: set[Path] | None = None) -> Path:
         dest = self.root / f"{hashlib.sha256(str(source).encode()).hexdigest()}{source.suffix}"
-        part = dest.with_name(f"{dest.name}.part")
+        dest_resolved = dest.resolve()
+        part = dest.with_name(f"{dest.name}.{uuid.uuid4().hex}.part")
+        part_resolved = part.resolve()
+        with self._lock:
+            self._active_dest_counts[dest_resolved] = (
+                self._active_dest_counts.get(dest_resolved, 0) + 1
+            )
+            self._active_dests.add(dest_resolved)
+            self._active_parts.add(part_resolved)
         try:
-            if dest.is_file() and dest.stat().st_size == source.stat().st_size:
+            source_size = source.stat().st_size
+            if dest.is_file() and dest.stat().st_size == source_size:
                 return dest
-            for leftover in self.root.glob("*.part"):
-                if leftover.is_file() or leftover.is_symlink():
-                    leftover.unlink(missing_ok=True)
-            self._evict_for(source.stat().st_size, keep or set())
-            with source.open("rb") as src_f, part.open("wb") as dst_f:
-                shutil.copyfileobj(src_f, dst_f)
-            os.replace(part, dest)
-            return dest
+            self._sweep_stale_parts()
+            with self._lock:
+                self._evict_for(source_size, keep or set(), exclude=source)
+            for attempt in range(2):
+                try:
+                    with source.open("rb") as src_f, part.open("wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    os.replace(part, dest)
+                    return dest
+                except OSError as exc:
+                    try:
+                        part.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if exc.errno != errno.ENOSPC:
+                        raise
+                    if attempt == 0 and self.evict_on_enospc:
+                        with self._lock:
+                            freed = self._evict_for_space(
+                                needed=source_size,
+                                keep=keep or set(),
+                                exclude=source,
+                            )
+                        if freed > 0:
+                            continue
+                    with self._lock:
+                        self.no_space_count += 1
+                        self.last_no_space_at = datetime.now(UTC)
+                    logger.warning("cache: copy failed ENOSPC (disk_full)")
+                    return source
+            return source
         except OSError as exc:
             try:
                 part.unlink(missing_ok=True)
@@ -204,6 +260,19 @@ class StreamCache:
             )
             logger.warning("cache: copy failed %s", err_name)
             return source
+        finally:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._lock:
+                self._active_parts.discard(part_resolved)
+                remaining = self._active_dest_counts.get(dest_resolved, 1) - 1
+                if remaining <= 0:
+                    self._active_dest_counts.pop(dest_resolved, None)
+                    self._active_dests.discard(dest_resolved)
+                else:
+                    self._active_dest_counts[dest_resolved] = remaining
 
     def purge_unused(self, keep: set[Path]) -> None:
         kept = {path.resolve() for path in keep}
@@ -211,20 +280,83 @@ class StreamCache:
             if path.is_file() and path.resolve() not in kept:
                 path.unlink()
 
-    def _evict_for(self, needed: int, keep: set[Path]) -> None:
+    def _sweep_stale_parts(self) -> None:
+        with self._lock:
+            for path in self.root.iterdir():
+                if not _MANAGED_PART_RE.fullmatch(path.name):
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if path.resolve() in self._active_parts:
+                    continue
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+
+    def _evict_for_space(self, needed: int, keep: set[Path], exclude: Path) -> int:
+        if needed <= 0:
+            return 0
+        kept = {path.resolve() for path in keep}
+        excluded = exclude.resolve()
+        candidates: list[tuple[float, Path, int]] = []
+        for path in self.root.iterdir():
+            if not _MANAGED_CACHE_RE.fullmatch(path.name):
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            resolved = path.resolve()
+            if resolved in kept or resolved in self._active_dests or resolved == excluded:
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            candidates.append((st.st_mtime, path, st.st_size))
+        candidates.sort(key=lambda item: item[0])
+        freed = 0
+        for _mtime, victim, size in candidates:
+            if freed >= needed:
+                break
+            try:
+                victim.unlink()
+                freed += size
+            except OSError:
+                continue
+        return freed
+
+    def _evict_for(self, needed: int, keep: set[Path], exclude: Path | None = None) -> None:
         if self.quota_bytes is None:
             return
         kept = {path.resolve() for path in keep}
-        files = [path for path in self.root.iterdir() if path.is_file()]
-        used = sum(path.stat().st_size for path in files)
+        excluded = exclude.resolve() if exclude is not None else None
+        entries: list[tuple[float, int, Path]] = []
+        used = 0
+        for path in self.root.iterdir():
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            used += st.st_size
+            resolved = path.resolve()
+            if (
+                resolved in kept
+                or resolved in self._active_dests
+                or resolved in self._active_parts
+                or (excluded is not None and resolved == excluded)
+            ):
+                continue
+            entries.append((st.st_mtime, st.st_size, path))
         if used + needed <= self.quota_bytes:
             return
-        victims = sorted(
-            (path for path in files if path.resolve() not in kept),
-            key=lambda path: path.stat().st_mtime,
-        )
-        for victim in victims:
-            used -= victim.stat().st_size
-            victim.unlink()
+        entries.sort(key=lambda item: item[0])
+        for _mtime, size, victim in entries:
+            try:
+                victim.unlink()
+            except OSError:
+                continue
+            used -= size
             if used + needed <= self.quota_bytes:
                 return

@@ -261,6 +261,7 @@ def test_lists_for_smart_playlists(client: TestClient) -> None:
         {"limit": 0},
         {"limit": 501},
         {"offset": -1},
+        {"sort": "bogus"},
     ):
         assert client.get("/v1/ratings", params=params).status_code == 422, params
 

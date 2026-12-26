@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -25,6 +27,8 @@ from pydantic import BaseModel
 
 from app.admin import install_admin
 from app.admin_web import install_admin_web
+from app.web_player import install_web_player
+from app.web_home import install_web_home
 from app.app_reports import install_app_reports
 from app.auth import install_auth
 from app.cache import StreamCache
@@ -69,8 +73,33 @@ from app.store import (
     purge_sessions,
     token_hash,
 )
+from app.subsonic import (
+    ResolvedAudio,
+    SubsonicError,
+    SubsonicRegistry,
+    install_subsonic,
+)
+from app.subsonic_auth import DbSubsonicAuth, install_subsonic_keys
+from app.subsonic_catalog import register_catalog_core_methods
+from app.subsonic_covers import register_cover_methods
+from app.subsonic_library import register_library_methods
+from app.subsonic_lists import register_catalog_list_methods
+from app.subsonic_media import register_media_methods
+from app.subsonic_playlists import register_playlist_methods
+from app.subsonic_search import register_search_methods
 from app.track_by_mbid import load_recording
-from app.variants import VariantFailed, asset_stem, asset_variant_path, make_opus, needs_opus
+from app.variants import (
+    BadAssetStore,
+    VariantFailed,
+    asset_stem,
+    asset_variant_path,
+    asset_version_path,
+    invalidate_stale_variant,
+    make_opus,
+    needs_opus,
+    read_asset_version,
+    write_asset_version,
+)
 
 logger = logging.getLogger("apertonodo")
 
@@ -85,6 +114,463 @@ class NoSource(AcquireFailed):
 
 class LowConfidence(NoSource):
     """Candidates existed, but all fell below confidence threshold."""
+
+
+class AssetQuarantined(LowConfidence):
+    """All matching candidates are quarantined in BadAssetStore."""
+
+
+_SUBSONIC_MIME_TYPES: dict[str, str] = {
+    **MEDIA_TYPES,
+    "ogg": "audio/ogg",
+    "aac": "audio/aac",
+    "wav": "audio/wav",
+}
+
+_SUBSONIC_MIME_TO_SUFFIX: dict[str, tuple[str, str]] = {
+    "audio/mpeg": ("audio/mpeg", "mp3"),
+    "audio/mp3": ("audio/mpeg", "mp3"),
+    "audio/flac": ("audio/flac", "flac"),
+    "audio/x-flac": ("audio/flac", "flac"),
+    "audio/ogg": ("audio/ogg", "opus"),
+    "audio/opus": ("audio/ogg", "opus"),
+    "audio/mp4": ("audio/mp4", "m4a"),
+    "audio/x-m4a": ("audio/mp4", "m4a"),
+    "audio/aac": ("audio/aac", "aac"),
+    "audio/wav": ("audio/wav", "wav"),
+    "audio/x-wav": ("audio/wav", "wav"),
+}
+
+_PROBE_RANGE_BYTES = 4096
+_PROBE_TIMEOUT_S = 10.0
+_OPUS_BIT_RATE_KBPS = 160
+
+
+def _parse_content_range_total(header: str) -> int | None:
+    """Parse total byte length from `Content-Range: bytes start-end/total`."""
+    if not header:
+        return None
+    _, sep, total_part = header.rpartition("/")
+    if not sep:
+        return None
+    raw = total_part.strip()
+    if raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _parse_content_length(header: str) -> int | None:
+    raw = header.strip()
+    if raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _etag_validator(raw: str) -> str:
+    """Encode HTTP ETag preserving weak vs strong distinction without embedded quotes."""
+    value = raw.strip()
+    if value.startswith('W/"') and value.endswith('"') and len(value) >= 4:
+        inner = value[3:-1].replace("%", "%25").replace('"', "%22")
+        return f"et:w:{inner}"
+    if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+        inner = value[1:-1].replace("%", "%25").replace('"', "%22")
+        return f"et:s:{inner}"
+    escaped = value.replace("%", "%25").replace('"', "%22")
+    return f"et:r:{escaped}"
+
+
+def _local_variant_etag(asset_id: str, st: os.stat_result, kind: str, file_version: str | None) -> tuple[str, str]:
+    variant_version = f"{kind}:{st.st_size}:{st.st_mtime_ns}"
+    if file_version:
+        variant_version = f"{variant_version}:fv:{file_version}"
+    return variant_version, f'"{token_hash(asset_id)}-{variant_version}"'
+
+
+def _local_resolved_audio(
+    *,
+    track_id: str,
+    asset_id: str,
+    path: Path,
+    st: os.stat_result,
+    kind: str,
+    media_type: str,
+    suffix: str,
+    bit_rate: int | None,
+    file_version: str | None = None,
+) -> ResolvedAudio:
+    variant_version, etag = _local_variant_etag(asset_id, st, kind, file_version)
+    return ResolvedAudio(
+        track_id=track_id,
+        asset_id=asset_id,
+        path=path,
+        stream_url=None,
+        stream_headers={},
+        size=st.st_size,
+        media_type=media_type,
+        suffix=suffix,
+        bit_rate=bit_rate,
+        etag=etag,
+        variant_version=variant_version,
+        supports_range=True,
+    )
+
+
+async def _probe_file_version(
+    extensions: Extensions,
+    asset_id: str,
+    *,
+    client_factory: Callable[..., httpx.AsyncClient] = httpx.AsyncClient,
+) -> str | None:
+    ext_name, sep, file_id = asset_id.partition(":")
+    if not sep or not ext_name or not file_id:
+        return None
+    base_url = extensions.urls.get(ext_name)
+    if not base_url:
+        return None
+    stream_url = f"{base_url}/v1/files/{file_id}"
+    timeout = httpx.Timeout(_PROBE_TIMEOUT_S, connect=1.0)
+    try:
+        async with client_factory(timeout=timeout) as client:
+            async with client.stream("HEAD", stream_url, follow_redirects=True) as resp:
+                if resp.status_code in (200, 206):
+                    return resp.headers.get("x-apertono-file-version", "").strip() or None
+                if resp.status_code not in (405, 501):
+                    return None
+            async with client.stream(
+                "GET",
+                stream_url,
+                headers={"Range": "bytes=0-0"},
+                follow_redirects=True,
+            ) as resp:
+                if resp.status_code in (200, 206):
+                    return resp.headers.get("x-apertono-file-version", "").strip() or None
+    except httpx.HTTPError:
+        return None
+    return None
+
+
+def _read_valid_opus(
+    variant_dir: Path,
+    asset_id: str,
+    current_version: str | None,
+    lock: threading.Lock,
+) -> tuple[Path, os.stat_result, str | None] | None:
+    with lock:
+        if current_version:
+            invalidate_stale_variant(variant_dir, asset_id, current_version)
+        try:
+            target = asset_variant_path(variant_dir, asset_id)
+        except VariantFailed:
+            return None
+        st = _stat_regular_file(target)
+        if st is None:
+            return None
+        stored_version = read_asset_version(variant_dir, asset_id) or current_version
+        return target, st, stored_version
+
+
+def _stat_regular_file(path: Path) -> os.stat_result | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return st
+
+
+class AppSubsonicPlayback:
+    """Concrete SubsonicPlayback backed by app track lookup, quarantine, Opus variants, and extensions."""
+
+    def __init__(
+        self,
+        *,
+        find_track: Callable[[str], Awaitable[dict[str, Any] | None]],
+        select_extension: Callable[..., Awaitable[str]],
+        variant_dir: Path,
+        bad_assets: BadAssetStore,
+        extensions: Extensions,
+        asset_formats: dict[str, str],
+        asset_versions: dict[str, str] | None = None,
+        publish_lock: threading.Lock | None = None,
+        playback_budget_s: float = 50.0,
+        client_factory: Callable[..., httpx.AsyncClient] = httpx.AsyncClient,
+    ) -> None:
+        self._find_track = find_track
+        self._select_extension = select_extension
+        self._variant_dir = variant_dir
+        self._bad_assets = bad_assets
+        self._extensions = extensions
+        self._asset_formats = asset_formats
+        self._asset_versions = asset_versions if asset_versions is not None else {}
+        self._publish_lock = publish_lock if publish_lock is not None else threading.Lock()
+        self._playback_budget_s = playback_budget_s
+        self._client_factory = client_factory
+
+    def _wants_opus(self, fmt: str | None, raw: bool) -> bool:
+        if raw:
+            return False
+        if fmt is None or not fmt.strip():
+            return True
+        return fmt.strip().lower() in ("opus", "ogg")
+
+    def _local_variant(self, *, track_id: str, asset_id: str) -> ResolvedAudio | None:
+        current_version = self._asset_versions.get(asset_id)
+        found = _read_valid_opus(self._variant_dir, asset_id, current_version, self._publish_lock)
+        if found is None:
+            return None
+        target, st, stored_version = found
+        return _local_resolved_audio(
+            track_id=track_id,
+            asset_id=asset_id,
+            path=target,
+            st=st,
+            kind="opus",
+            media_type="audio/ogg",
+            suffix="opus",
+            bit_rate=_OPUS_BIT_RATE_KBPS,
+            file_version=stored_version,
+        )
+
+    async def _try_local_variant(self, *, track_id: str, asset_id: str) -> ResolvedAudio | None:
+        try:
+            candidate = asset_variant_path(self._variant_dir, asset_id)
+        except VariantFailed:
+            return None
+        if await asyncio.to_thread(_stat_regular_file, candidate) is None:
+            return None
+        probed_version = await _probe_file_version(
+            self._extensions, asset_id, client_factory=self._client_factory
+        )
+        if probed_version:
+            self._asset_versions[asset_id] = probed_version
+        return await asyncio.to_thread(
+            self._local_variant, track_id=track_id, asset_id=asset_id
+        )
+
+    def _local_track_file(self, *, track_id: str, track: dict[str, Any]) -> ResolvedAudio | None:
+        raw_path = track.get("media_path") or track.get("path")
+        if not raw_path:
+            return None
+        path = Path(str(raw_path))
+        st = _stat_regular_file(path)
+        if st is None:
+            return None
+        ext = path.suffix.lstrip(".").lower()
+        asset_id = str(track.get("asset") or "").strip() or f"local:{track_id}"
+        media_type = _SUBSONIC_MIME_TYPES.get(ext, "application/octet-stream")
+        kind = ext or "orig"
+        return _local_resolved_audio(
+            track_id=track_id,
+            asset_id=asset_id,
+            path=path,
+            st=st,
+            kind=kind,
+            media_type=media_type,
+            suffix=ext or "bin",
+            bit_rate=None,
+        )
+
+    async def _probe_remote(
+        self,
+        *,
+        track_id: str,
+        asset_id: str,
+        ext_name: str,
+        file_id: str,
+    ) -> ResolvedAudio:
+        base_url = self._extensions.urls.get(ext_name)
+        if not base_url:
+            raise SubsonicError(0)
+        stream_url = f"{base_url}/v1/files/{file_id}"
+        timeout = httpx.Timeout(_PROBE_TIMEOUT_S, connect=1.0)
+        try:
+            async with self._client_factory(timeout=timeout) as client:
+                needs_full_hash = False
+                validator = ""
+                async with client.stream(
+                    "GET",
+                    stream_url,
+                    headers={"Range": f"bytes=0-{_PROBE_RANGE_BYTES - 1}"},
+                    follow_redirects=True,
+                ) as resp:
+                    if resp.status_code not in (200, 206):
+                        raise SubsonicError(0)
+                    file_version = resp.headers.get("x-apertono-file-version", "").strip()
+                    header_etag = resp.headers.get("etag", "").strip()
+                    last_modified = resp.headers.get("last-modified", "").strip()
+                    content_range = resp.headers.get("content-range", "").strip()
+                    content_type = resp.headers.get("content-type", "").split(";")[0].strip().casefold()
+
+                    if resp.status_code == 206 and content_range.lower().startswith("bytes "):
+                        supports_range = True
+                        size = _parse_content_range_total(content_range)
+                    else:
+                        supports_range = False
+                        size = _parse_content_length(resp.headers.get("content-length", ""))
+
+                    if file_version:
+                        self._asset_versions[asset_id] = file_version
+                        validator = f"fv:{file_version}"
+                    elif header_etag:
+                        validator = _etag_validator(header_etag)
+                    elif last_modified:
+                        validator = f"lm:{last_modified}"
+                    else:
+                        hasher = hashlib.sha256()
+                        total_read = 0
+                        async for chunk in resp.aiter_bytes():
+                            hasher.update(chunk)
+                            total_read += len(chunk)
+                        if resp.status_code == 200:
+                            if size is None:
+                                size = total_read
+                            validator = f"h:{hasher.hexdigest()[:16]}"
+                        elif size is not None and total_read >= size:
+                            validator = f"h:{hasher.hexdigest()[:16]}"
+                        else:
+                            needs_full_hash = True
+
+                if needs_full_hash:
+                    hasher = hashlib.sha256()
+                    total_read = 0
+                    async with client.stream(
+                        "GET",
+                        stream_url,
+                        follow_redirects=True,
+                    ) as full_resp:
+                        if full_resp.status_code != 200:
+                            raise SubsonicError(0)
+                        async for chunk in full_resp.aiter_bytes():
+                            hasher.update(chunk)
+                            total_read += len(chunk)
+                        full_len = _parse_content_length(full_resp.headers.get("content-length", ""))
+                        size = full_len if full_len is not None else total_read
+                    validator = f"h:{hasher.hexdigest()[:16]}"
+        except SubsonicError:
+            raise
+        except httpx.HTTPError:
+            raise SubsonicError(0) from None
+
+        known_fmt = self._asset_formats.get(asset_id, "").strip().lower()
+        mapped = _SUBSONIC_MIME_TO_SUFFIX.get(content_type)
+        if mapped is not None:
+            media_type, suffix = mapped
+            if known_fmt and content_type == "audio/ogg" and known_fmt in ("ogg", "opus"):
+                suffix = known_fmt
+        elif known_fmt:
+            suffix = known_fmt
+            media_type = _SUBSONIC_MIME_TYPES.get(known_fmt, content_type or "application/octet-stream")
+        else:
+            media_type = content_type or "application/octet-stream"
+            suffix = "mp3"
+
+        size_part = str(size) if size is not None else "u"
+        variant_version = f"{suffix}:{size_part}:{validator}"
+        etag = f'"{token_hash(asset_id)}-{variant_version}"'
+        return ResolvedAudio(
+            track_id=track_id,
+            asset_id=asset_id,
+            path=None,
+            stream_url=stream_url,
+            stream_headers={},
+            size=size,
+            media_type=media_type,
+            suffix=suffix,
+            bit_rate=None,
+            etag=etag,
+            variant_version=variant_version,
+            supports_range=supports_range,
+        )
+
+    async def resolve_audio(
+        self,
+        *,
+        track_id: str,
+        canonical_key: str,
+        title: str,
+        artist: str,
+        fmt: str | None = None,
+        max_bit_rate: int | None = None,
+        raw: bool = False,
+    ) -> ResolvedAudio:
+        track = await self._find_track(track_id)
+        if track is None:
+            if title.strip() and artist.strip():
+                track = {
+                    "id": track_id,
+                    "canonical_key": canonical_key,
+                    "title": title,
+                    "artist": artist,
+                    "duration_ms": 0,
+                }
+            else:
+                raise SubsonicError(70)
+
+        preset_asset = str(track.get("asset") or "").strip()
+        if preset_asset and self._bad_assets.is_bad(preset_asset):
+            raise SubsonicError(70)
+
+        wants_opus = self._wants_opus(fmt, raw)
+        if preset_asset:
+            asset_id = preset_asset
+            if wants_opus:
+                local_opus = await self._try_local_variant(
+                    track_id=track_id, asset_id=asset_id
+                )
+                if local_opus is not None:
+                    return local_opus
+            local_file = await asyncio.to_thread(
+                self._local_track_file, track_id=track_id, track=track
+            )
+            if local_file is not None:
+                if self._bad_assets.is_bad(local_file.asset_id):
+                    raise SubsonicError(70)
+                return local_file
+        else:
+            local_file = await asyncio.to_thread(
+                self._local_track_file, track_id=track_id, track=track
+            )
+            if local_file is not None:
+                if self._bad_assets.is_bad(local_file.asset_id):
+                    raise SubsonicError(70)
+                return local_file
+
+            started = time.monotonic()
+            deadline = started + self._playback_budget_s
+            prefer = "opus" if wants_opus else None
+            try:
+                asset_id = await self._select_extension(
+                    track,
+                    started,
+                    deadline,
+                    f"subsonic {track_id[:8]}",
+                    prefer=prefer,
+                )
+            except AssetQuarantined:
+                raise SubsonicError(70) from None
+            except AcquireFailed:
+                raise SubsonicError(0) from None
+
+            if self._bad_assets.is_bad(asset_id):
+                raise SubsonicError(70)
+
+            if wants_opus:
+                local_opus = await self._try_local_variant(
+                    track_id=track_id, asset_id=asset_id
+                )
+                if local_opus is not None:
+                    return local_opus
+
+        ext_name, sep, file_id = asset_id.partition(":")
+        if not sep or not ext_name or not file_id:
+            raise SubsonicError(0)
+        return await self._probe_remote(
+            track_id=track_id,
+            asset_id=asset_id,
+            ext_name=ext_name,
+            file_id=file_id,
+        )
 
 
 # Consecutive failures required before catalog is considered down rather than
@@ -283,13 +769,41 @@ def create_app(
         has_client = httpx.AsyncClient() if application.state.extensions else None
         if has_client is not None:
             use_extensions(Playable(application.state.extensions.urls, client=has_client, client_factory=httpx.AsyncClient))
+        async def _quarantine_retry_loop() -> None:
+            delay_s = 5.0
+            try:
+                while True:
+                    if application.state.extensions and application.state.bad_assets.pending_notifications():
+                        sent = await asyncio.to_thread(
+                            application.state.bad_assets.retry_pending_notifications,
+                            application.state.extensions,
+                            max_duration_s=5.0,
+                        )
+                        if not application.state.bad_assets.pending_notifications():
+                            return
+                        delay_s = 5.0 if sent > 0 else min(delay_s * 3.0, 300.0)
+                    else:
+                        return
+                    await asyncio.sleep(delay_s)
+            except asyncio.CancelledError:
+                return
+
+        quarantine_retry = (
+            asyncio.create_task(_quarantine_retry_loop())
+            if application.state.extensions and application.state.bad_assets.pending_notifications()
+            else None
+        )
         try:
             yield
         finally:
             if has_client is not None:
                 use_extensions(None)
                 await has_client.aclose()
-            tasks = [task for task in (worker, sending, measurer) if task is not None]
+            tasks = [
+                task
+                for task in (worker, sending, measurer, quarantine_retry)
+                if task is not None
+            ]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -297,6 +811,9 @@ def create_app(
                 await plays.close()
             if application.state.lastfm_client is not None:
                 await application.state.lastfm_client.aclose()
+            report_dispatcher = getattr(application.state, "report_dispatcher", None)
+            if report_dispatcher is not None:
+                await asyncio.to_thread(report_dispatcher.close, 1.0)
             await asyncio.to_thread(application.state.variant_executor.shutdown, wait=True)
 
     app = FastAPI(title="music-stream", lifespan=lifespan)
@@ -304,6 +821,7 @@ def create_app(
         os.environ.get("VARIANT_DIR")
         or (cache_dir / "variants" if cache_dir is not None else Path(tempfile.gettempdir()) / "apertonodo-variants")
     )
+    app.state.bad_assets = BadAssetStore(app.state.variant_dir)
     app.state.variant_executor = ThreadPoolExecutor(max_workers=1)
     app.state.variant_pending = set()
     app.state.variant_jobs = {}
@@ -367,6 +885,8 @@ def create_app(
     app.state.last_sweep = time.monotonic()
     app.state.timing_tasks = set()
     app.state.asset_formats = {}
+    app.state.asset_versions = {}
+    app.state.variant_publish_lock = threading.Lock()
     app.state.sweep_task = None
     clock = now or (lambda: datetime.now(timezone.utc))
     cache = (
@@ -377,22 +897,57 @@ def create_app(
 
     def _make_asset_variant(asset: str, *, keep_lossy: bool = False) -> Path | None:
         """Full extension file -> Opus copy (FLAC/WAV). `keep_lossy` for downloads: MP3 etc. kept as-is."""
+        known_version = app.state.asset_versions.get(asset)
+        if app.state.bad_assets.is_bad(asset, file_version=known_version):
+            return None
         vid = token_hash(asset)[:8]
         began = time.monotonic()
         tmp: Path | None = None
+        staged: Path | None = None
+        target: Path | None = None
+        name = ""
+        file_id = ""
+        file_version: str | None = None
+        decode_corrupt = False
         key = (f"ext:{asset}", 0)
         try:
             stem = asset_stem(app.state.variant_dir, asset)
             target = asset_variant_path(app.state.variant_dir, asset)
-            if target.is_file():
-                return target
+            known_version = app.state.asset_versions.get(asset)
+            with app.state.variant_publish_lock:
+                if known_version:
+                    invalidate_stale_variant(app.state.variant_dir, asset, known_version)
+                if target.is_file():
+                    return target
             name, _, file_id = asset.partition(":")
             stem.parent.mkdir(parents=True, exist_ok=True)
             tmp = stem.with_name(f"{stem.name}.{secrets.token_hex(4)}.src")
-            ctype = app.state.extensions.fetch_file(name, file_id, tmp)
+            ctype, file_version = app.state.extensions.fetch_file_with_version(name, file_id, tmp)
+            if file_version:
+                app.state.asset_versions[asset] = file_version
             if needs_opus(tmp):
                 size = tmp.stat().st_size
-                make_opus(tmp, target)
+                staged = stem.with_name(f".{stem.name}.{secrets.token_hex(4)}.opus")
+                make_opus(tmp, staged)
+                effective_version = file_version or known_version
+                with app.state.variant_publish_lock:
+                    latest_version = app.state.asset_versions.get(asset)
+                    if latest_version and effective_version and latest_version != effective_version:
+                        staged.unlink(missing_ok=True)
+                        staged = None
+                        return None
+                    if effective_version:
+                        # Remove any old .opus before updating .version so readers never
+                        # pair stale audio with the new marker or delete a fresh .opus
+                        # before its .version marker exists.
+                        target.unlink(missing_ok=True)
+                        write_asset_version(app.state.variant_dir, asset, effective_version)
+                    else:
+                        asset_version_path(app.state.variant_dir, asset).unlink(missing_ok=True)
+                    os.replace(staged, target)
+                    staged = None
+                if effective_version:
+                    app.state.bad_assets.clear_if_version_changed(asset, effective_version)
                 logger.info(
                     "variant %s: ready in %d ms, %d → %d KB",
                     vid, _ms(began), size // 1024, target.stat().st_size // 1024,
@@ -406,15 +961,39 @@ def create_app(
                 return kept
         except VariantFailed as exc:
             logger.warning("variant %s: failed: %s", vid, exc)
+            if exc.kind == "decode_corrupt" and exc.code == 69 and name and file_id:
+                decode_corrupt = True
+                app.state.bad_assets.mark_bad(
+                    asset,
+                    ext_name=name,
+                    ext_file_id=file_id,
+                    file_version=file_version,
+                    reason="confirmed_decode_failure",
+                    ext_notified=False,
+                )
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+                if target is not None:
+                    with app.state.variant_publish_lock:
+                        target.unlink(missing_ok=True)
+                        asset_version_path(app.state.variant_dir, asset).unlink(missing_ok=True)
         except Exception as exc:  # noqa: BLE001
             logger.warning("variant %s: failed: %s", vid, type(exc).__name__)
         finally:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
+            if staged is not None:
+                staged.unlink(missing_ok=True)
             if not keep_lossy:
                 with app.state.variant_lock:
                     app.state.variant_pending.discard(key)
                     app.state.variant_jobs.pop(key, None)
+        if decode_corrupt:
+            app.state.bad_assets.notify_bad_asset(
+                asset,
+                extensions=app.state.extensions,
+                file_version=file_version,
+            )
         return None
 
     def _queue_variant(session: dict[str, Any]) -> Future[Path | None] | None:
@@ -693,6 +1272,8 @@ def create_app(
             raise DownloadFailed("no source") from None
         except AcquireFailed:
             raise DownloadFailed("unresolved") from None
+        if app.state.bad_assets.is_bad(asset):
+            raise DownloadFailed("asset quarantined")
         return {"asset": asset, "media_path": None}
 
     async def _pin_extension(asset: str, pinned: bool) -> None:
@@ -706,6 +1287,8 @@ def create_app(
         if not row.get("asset"):
             raise DownloadFailed("source unavailable")
         asset = str(row["asset"])
+        if app.state.bad_assets.is_bad(asset):
+            raise DownloadFailed("asset quarantined")
         target = asset_variant_path(app.state.variant_dir, asset)
         if await asyncio.to_thread(target.is_file):
             return target, "opus"
@@ -842,6 +1425,7 @@ def create_app(
         if timer:
             timer.mark("find")
         named = False
+        quarantined = False
         found: list[tuple[float, str, str, bool]] = []
         for name, answer in zip(names, answers, strict=True):
             if isinstance(answer, BaseException):
@@ -854,9 +1438,16 @@ def create_app(
                 except (TypeError, ValueError):
                     continue
                 if confidence >= CONFIDENCE_THRESHOLD:
+                    candidate_id = str(item["id"])
+                    cand_asset = f"{name}:{candidate_id}"
+                    raw_ver = item.get("file_version") or item.get("version") or app.state.asset_versions.get(cand_asset)
+                    cand_ver = str(raw_ver) if raw_ver else None
+                    if app.state.bad_assets.is_bad(cand_asset, file_version=cand_ver):
+                        quarantined = True
+                        continue
                     quality = str(item.get("quality") or "").lower()
                     is_lossless = quality in ("lossless", "hires")
-                    found.append((confidence, name, str(item["id"]), is_lossless))
+                    found.append((confidence, name, candidate_id, is_lossless))
         if prefer == "lossless":
             lossless = [item for item in found if item[3]]
             rest = [item for item in found if not item[3]]
@@ -882,6 +1473,8 @@ def create_app(
             )
         if not found:
             logger.info("%s: no candidate above threshold", ref)
+            if quarantined:
+                raise AssetQuarantined
             raise LowConfidence if named else NoSource
         if timer:
             timer.source = found[0][1]
@@ -903,6 +1496,9 @@ def create_app(
                 # The extension names the format for the player badge: there is no file on the core's disk.
                 if isinstance(ready.get("format"), str):
                     app.state.asset_formats[f"{name}:{file_id}"] = ready["format"]
+                raw_version = ready.get("file_version")
+                if isinstance(raw_version, str) and raw_version.strip():
+                    app.state.asset_versions[f"{name}:{file_id}"] = raw_version.strip()
                 return f"{name}:{file_id}"
             logger.info("%s: extension %s (%.2f): not ready", ref, name, confidence)
         logger.info("%s: unresolved after %d ms", ref, _ms(started))
@@ -1110,7 +1706,11 @@ def create_app(
             return response
 
         if session.get("asset"):
-            name, _, file_id = str(session["asset"]).partition(":")
+            asset_key = str(session["asset"])
+            if app.state.bad_assets.is_bad(asset_key):
+                logger.info("stream %s: quarantined asset", sid)
+                return JSONResponse({"status": "gone"}, status_code=410)
+            name, _, file_id = asset_key.partition(":")
             began = time.monotonic()
             logger.info(
                 "stream %s: open %s range=%s",
@@ -1180,19 +1780,36 @@ def create_app(
                 if reason == "complete" and request.method != "HEAD" and lossless["yes"]:
                     _queue_variant(session)
 
+            book_file = session.get("book_file")
             if session.get("prefer") == "opus":
                 try:
-                    copy = asset_variant_path(app.state.variant_dir, str(session["asset"]))
+                    candidate = asset_variant_path(app.state.variant_dir, asset_key)
                 except VariantFailed:
-                    copy = None
-                if copy is not None and await asyncio.to_thread(copy.is_file):
-                    logger.info(
-                        "stream %s: opus copy %s range=%s",
-                        sid, request.method, "present" if request.headers.get("range") else "-",
+                    candidate = None
+                if candidate is not None and await asyncio.to_thread(_stat_regular_file, candidate) is not None:
+                    if book_file is None:
+                        probed_version = await _probe_file_version(app.state.extensions, asset_key)
+                        if probed_version:
+                            app.state.asset_versions[asset_key] = probed_version
+                    current_version = app.state.asset_versions.get(asset_key)
+                    found_opus = await asyncio.to_thread(
+                        _read_valid_opus,
+                        app.state.variant_dir,
+                        asset_key,
+                        current_version,
+                        app.state.variant_publish_lock,
                     )
-                    return guarded(audio_response(copy, request.headers.get("range")))
-
-            book_file = session.get("book_file")
+                    if found_opus is not None:
+                        copy, st, effective_version = found_opus
+                        resp = audio_response(copy, request.headers.get("range"))
+                        if effective_version:
+                            _, etag = _local_variant_etag(asset_key, st, "opus", effective_version)
+                            resp.headers["ETag"] = etag
+                        logger.info(
+                            "stream %s: opus copy %s range=%s",
+                            sid, request.method, "present" if request.headers.get("range") else "-",
+                        )
+                        return guarded(resp)
             try:
                 result = await (
                     app.state.book_extensions if book_file is not None else app.state.extensions
@@ -1206,6 +1823,9 @@ def create_app(
                     on_end=on_end_ext,
                     on_progress=on_progress,
                 )
+                resp_version = result.headers.get("x-apertono-file-version", "").strip()
+                if resp_version:
+                    app.state.asset_versions[asset_key] = resp_version
                 kind = result.headers.get("content-type", "").split(";")[0].strip().casefold()
                 lossless["yes"] = kind in ("audio/flac", "audio/x-flac", "audio/wav", "audio/x-wav")
                 return guarded(result)
@@ -1257,6 +1877,7 @@ def create_app(
         logger.info("catalog: no local MusicBrainz copy, using online MusicBrainz")
     # "My music": favorites, playlists, history (app/library.py).
     install_library(app, database_url=database_url)
+    install_web_home(app)
     # History: delete row, clear all, pause recording (app/history_control.py).
     install_history_control(app, database_url=database_url)
     # Star ratings and thumbs down (app/ratings.py).
@@ -1323,28 +1944,73 @@ def create_app(
         play=_book_play,
     )
     install_auth(app, database_url, now=now)
+    install_subsonic_keys(app, database_url)
+    app.state.subsonic_playback = AppSubsonicPlayback(
+        find_track=_find_track,
+        select_extension=_select_extension,
+        variant_dir=app.state.variant_dir,
+        bad_assets=app.state.bad_assets,
+        extensions=app.state.extensions,
+        asset_formats=app.state.asset_formats,
+        asset_versions=app.state.asset_versions,
+        publish_lock=app.state.variant_publish_lock,
+        playback_budget_s=app.state.playback_budget_s,
+    )
+    subsonic_registry = SubsonicRegistry()
+    register_catalog_core_methods(subsonic_registry)
+    register_catalog_list_methods(subsonic_registry)
+    register_search_methods(subsonic_registry)
+    register_media_methods(subsonic_registry)
+    register_cover_methods(subsonic_registry)
+    register_playlist_methods(subsonic_registry)
+    register_library_methods(subsonic_registry)
+    install_subsonic(
+        app,
+        auth=DbSubsonicAuth(database_url, now=clock),
+        server_version="0.1.0",
+        database_url=database_url,
+        registry=subsonic_registry,
+    )
     downloads = install_downloads(
         app, database_url=database_url, poll_s=download_poll_s,
         acquire=_acquire_download, prepare=_prepare_download, pin=_pin_extension,
+        is_bad_asset=app.state.bad_assets.is_bad,
     )
     # Catalog snapshot for mobile app (app/catalog_snapshot.py).
     install_catalog_snapshot(app, database_url=database_url)
     install_app_reports(app, api_key=api_key)
 
+    _storage_root: Path | None = (
+        cache.root
+        if cache is not None
+        else (
+            app.state.variant_dir
+            if (variant_dir is not None or bool(os.environ.get("VARIANT_DIR")))
+            else None
+        )
+    )
+
     def _admin_space() -> dict[str, int]:
-        assert cache is not None
-        usage = shutil.disk_usage(cache.root)
-        used = sum(path.stat().st_size for path in cache.root.iterdir() if path.is_file())
+        assert _storage_root is not None
+        _storage_root.mkdir(parents=True, exist_ok=True)
+        usage = shutil.disk_usage(_storage_root)
+        used = sum(path.stat().st_size for path in _storage_root.iterdir() if path.is_file())
         return {"total_bytes": usage.total, "free_bytes": usage.free, "cache_bytes": used}
+
+    def _admin_cache_stats() -> dict[str, int]:
+        assert cache is not None
+        return {"no_space_count": cache.no_space_count}
 
     # Admin: /v1/admin endpoints (app/admin.py) and /admin web UI (app/admin_web.py).
     install_admin(
         app,
         database_url=database_url,
         api_key=api_key,
-        storage=_admin_space if cache is not None else None,
+        storage=_admin_space if _storage_root is not None else None,
+        cache_stats=_admin_cache_stats if cache is not None else None,
     )
     install_admin_web(app)
+    install_web_player(app)
     # Podcasts: endpoints, directory client, feed crawler (app/podcast_wiring.py).
     install_podcast_suite(app, database_url=database_url, env=os.environ)
     return app

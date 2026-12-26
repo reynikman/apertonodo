@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from collections.abc import Mapping
 from typing import Any
@@ -9,7 +10,7 @@ from uuid import UUID
 import asyncpg
 from fastapi.responses import JSONResponse
 
-from app.auth import user_for_token
+from app.auth import MEDIA_COOKIE_NAME, extract_cookie, resolve_token_session
 from app.store import token_hash
 
 logger = logging.getLogger("apertonodo")
@@ -21,19 +22,96 @@ API_KEY_HEADER = b"x-apertonodo-key"
 # Old header name: production CI, owner scripts and installed apps still send it.
 OLD_API_KEY_HEADER = b"x-flowtune-key"  # old name, accepted until clients are moved
 
-# Exactly six paths are open. /v1/health has public smoke test and must
-# work without credentials. /v1/auth/login — client does not carry shared key
-# and logs in with username and password; if locked, nobody could log in.
-# /v1/auth/claim (FT-856) — first login by invitation code: the person has no
-# password yet and invents it here.
-# Three /admin page files (FT-699): contain no data, page logs in via
-# /v1/auth/login, while its /v1/admin/* endpoints remain locked.
-# Everything else is locked — /v1/ready, /docs, /openapi.json and the stream itself.
-# An allowlist rather than a blocklist: any new endpoint is locked by default,
-# rather than remaining exposed until remembered.
+# Exact allowlist of public paths: smoke check, auth entry points, /admin
+# static shell (FT-699), and /app static PWA shell (contains no user data;
+# all /v1/* APIs remain locked). An allowlist rather than a blocklist: any new
+# endpoint is locked by default.
 OPEN_PATHS = frozenset(
-    {"/v1/health", "/v1/auth/login", "/v1/auth/claim", "/admin", "/admin/admin.css", "/admin/admin.js"}
+    {
+        "/v1/health",
+        "/v1/auth/login",
+        "/v1/auth/claim",
+        "/v1/auth/web-refresh",
+        "/v1/auth/web-logout",
+        "/admin",
+        "/admin/admin.css",
+        "/admin/admin.js",
+        "/app",
+        "/app/manifest.webmanifest",
+        "/app/sw.js",
+        "/app/icon.svg",
+        "/app/icon-maskable.svg",
+        "/app/icons.js",
+        "/app/genres/alternative-v1.jpg",
+        "/app/genres/books-v1.jpg",
+        "/app/genres/classical-v1.jpg",
+        "/app/genres/electronic-v1.jpg",
+        "/app/genres/hip-hop-v1.jpg",
+        "/app/genres/jazz-v1.jpg",
+        "/app/genres/metal-v1.jpg",
+        "/app/genres/podcasts-v1.jpg",
+        "/app/genres/pop-v1.jpg",
+        "/app/genres/reggae-v1.jpg",
+        "/app/genres/rnb-v1.jpg",
+        "/app/genres/rock-v1.jpg",
+        "/app/app.css",
+        "/app/catalog.css",
+        "/app/library.css",
+        "/app/media.css",
+        "/app/dom.js",
+        "/app/i18n.js",
+        "/app/api.js",
+        "/app/player.js",
+        "/app/media.js",
+        "/app/auth.js",
+        "/app/catalog.js",
+        "/app/library.js",
+        "/app/settings.js",
+        "/app/views.js",
+        "/app/app.js",
+        "/app/fonts/onest-400-v1.ttf",
+        "/app/fonts/onest-500-v1.ttf",
+        "/app/fonts/onest-600-v1.ttf",
+        "/app/fonts/onest-700-v1.ttf",
+        "/app/fonts/jetbrains-mono-500-v1.ttf",
+    }
 )
+
+# OpenSubsonic endpoints perform their own authentication inside /rest/{method}.
+# Checked strictly before trailing-slash normalization so traversal or multi-segment
+# paths are rejected by the perimeter guard.
+_REST_PATH_RE = re.compile(r"/rest/[A-Za-z0-9]+(?:\.view)?")
+_STREAM_PATH_RE = re.compile(r"/v1/stream/[A-Za-z0-9_-]+")
+_COVER_OR_PHOTO_PATH_RE = re.compile(r"/v1/(?:covers|photos)/[0-9a-fA-F-]+")
+_ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
+
+
+def is_web_media_request(method: str, raw_path: str) -> bool:
+    """Allow opaque media-ticket cookies only on exact safe media endpoints."""
+    if method in ("GET", "HEAD") and _STREAM_PATH_RE.fullmatch(raw_path):
+        return True
+    return method == "GET" and (
+        bool(_COVER_OR_PHOTO_PATH_RE.fullmatch(raw_path))
+        or raw_path == "/v1/covers/podcast/image"
+    )
+
+
+def _extract_media_cookie(headers: Any) -> tuple[str | None, bool]:
+    """Return `(value, invalid_or_duplicate)` without logging cookie contents."""
+    return extract_cookie(headers, MEDIA_COOKIE_NAME)
+
+
+def _sec_fetch_site_allowed(headers: Any) -> bool:
+    values = [v for n, v in headers if n.lower() == b"sec-fetch-site"]
+    if not values:
+        return True
+    if len(values) > 1:
+        return False
+    try:
+        site = values[0].decode("ascii").strip()
+    except UnicodeDecodeError:
+        return False
+    return site in _ALLOWED_FETCH_SITES
 
 # A shorter key is a typo or placeholder like "test", not real security.
 MIN_API_KEY_LEN = 32
@@ -99,29 +177,48 @@ class ApiKeyGuard:
         await response(scope, receive, send)
 
     def _allowed(self, scope: dict[str, Any]) -> bool:
-        path = str(scope.get("path", "")).rstrip("/") or "/"
+        raw_path = str(scope.get("path", ""))
+        method = str(scope.get("method", "GET"))
+        if (
+            scope.get("type", "http") == "http"
+            and method in ("GET", "POST")
+            and _REST_PATH_RE.fullmatch(raw_path)
+        ):
+            return True
+        path = raw_path.rstrip("/") or "/"
         if path in OPEN_PATHS:
             return True
         # A bearer is let through only where UserGuard checks it against the token table:
         # under /v1/. Outside it a made-up "Bearer x" opened /docs and /openapi.json.
-        for name, value in scope.get("headers") or () if path.startswith("/v1/") else ():
+        raw_headers = scope.get("headers") or ()
+        has_auth = any(name.lower() == b"authorization" for name, _ in raw_headers)
+        for name, value in raw_headers if path.startswith("/v1/") else ():
             if name.lower() == b"authorization":
                 parts = value.split(b" ", 1)
                 if len(parts) == 2 and parts[0].lower() == b"bearer":
                     return True
+        if (
+            not has_auth
+            and scope.get("type", "http") == "http"
+            and is_web_media_request(method, raw_path)
+            and _sec_fetch_site_allowed(raw_headers)
+        ):
+            ticket, bad_cookie = _extract_media_cookie(raw_headers)
+            if ticket is not None and not bad_cookie:
+                return True
         if not self.key:
             # Guard without key is locked, not open: otherwise an empty
             # environment variable would quietly expose the entire perimeter.
             return False
         # compare_digest, not ==: standard comparison aborts on the
         # first mismatched byte, leaking key timing information.
-        return _key_ok(scope.get("headers") or (), self.key)
+        return _key_ok(raw_headers, self.key)
 
 
 class UserGuard:
     """Resolve a live bearer once for each protected API request."""
 
-    OPEN_PATHS = frozenset({"/v1/health", "/v1/auth/login", "/v1/auth/claim"})
+    OPEN_PATHS = frozenset({"/v1/health", "/v1/auth/login", "/v1/auth/claim", "/v1/auth/web-refresh", "/v1/auth/web-logout"})
 
     def __init__(
         self, app: Any, database_url: str | None, api_key: str | None = None
@@ -145,28 +242,39 @@ class UserGuard:
             if not self.database_url:
                 await self._deny(scope, receive, send, 503)
                 return
+            raw_token = parts[1].decode("ascii")
             try:
                 conn = await asyncpg.connect(self.database_url)
                 try:
-                    user_id = await user_for_token(conn, parts[1].decode("ascii"))
+                    session = await resolve_token_session(conn, raw_token)
                     user = await conn.fetchrow(
-                        "SELECT id, is_admin FROM users WHERE id = $1 AND is_active", UUID(user_id)
-                    ) if user_id else None
+                        "SELECT id, username, is_admin FROM users WHERE id = $1 AND is_active",
+                        UUID(session["user_id"]),
+                    ) if session else None
                 finally:
                     await conn.close()
             except Exception:
                 await self._deny(scope, receive, send, 503)
                 return
-            if user is None:
+            if session is None or user is None:
                 await self._deny(scope, receive, send, 401)
                 return
-            scope.setdefault("state", {})["user"] = {"id": str(user["id"]), "is_admin": user["is_admin"]}
-            scope["state"]["bearer_hash"] = token_hash(parts[1].decode("ascii"))
+            state = scope.setdefault("state", {})
+            state["user"] = {
+                "id": str(user["id"]),
+                "username": str(user["username"]),
+                "is_admin": user["is_admin"],
+            }
+            state["bearer_hash"] = session["parent_token_hash"]
+            if "web_access_hash" in session:
+                state["web_access_hash"] = session["web_access_hash"]
+                state["web_session_hash"] = session["web_session_hash"]
             await self.app(scope, receive, send)
             return
 
+        raw_headers = scope.get("headers", ())
         if self.api_key_bytes is not None:
-            if _key_ok(scope.get("headers", ()), self.api_key_bytes):
+            if _key_ok(raw_headers, self.api_key_bytes):
                 owner_id: UUID | None = None
                 if self.database_url:
                     try:
@@ -191,6 +299,57 @@ class UserGuard:
                 scope.setdefault("state", {})["user"] = {"id": str(owner_id), "is_admin": False}
                 await self.app(scope, receive, send)
                 return
+
+        method = str(scope.get("method", "GET"))
+        if kind == "http" and is_web_media_request(method, path):
+            ticket, bad_cookie = _extract_media_cookie(raw_headers)
+            if ticket is not None and not bad_cookie and _sec_fetch_site_allowed(raw_headers):
+                if not self.database_url:
+                    await self._deny(scope, receive, send, 503)
+                    return
+                try:
+                    conn = await asyncpg.connect(self.database_url)
+                    try:
+                        row = await conn.fetchrow(
+                            """SELECT t.user_id, t.parent_token_hash, u.is_active, u.is_admin
+                               FROM web_media_tickets t
+                               JOIN user_tokens ut ON ut.token_hash = t.parent_token_hash
+                               JOIN users u ON u.id = t.user_id
+                               WHERE t.ticket_hash = $1
+                                 AND t.expires_at > now()
+                                 AND ut.expires_at > now()
+                                 AND u.is_active""",
+                            token_hash(ticket),
+                        )
+                    finally:
+                        await conn.close()
+                except Exception:
+                    await self._deny(scope, receive, send, 503)
+                    return
+                if row is not None:
+                    state = scope.setdefault("state", {})
+                    state["user"] = {
+                        "id": str(row["user_id"]),
+                        "is_admin": bool(row["is_admin"]),
+                    }
+                    state["bearer_hash"] = row["parent_token_hash"]
+                    state["auth_via"] = "media_cookie"
+
+                    async def send_with_media_headers(message: dict[str, Any]) -> None:
+                        if message.get("type") == "http.response.start":
+                            filtered = [
+                                (k, v)
+                                for k, v in (message.get("headers") or ())
+                                if k.lower()
+                                not in (b"cross-origin-resource-policy", b"cache-control")
+                            ]
+                            filtered.append((b"cross-origin-resource-policy", b"same-origin"))
+                            filtered.append((b"cache-control", b"private, no-store"))
+                            message = {**message, "headers": filtered}
+                        await send(message)
+
+                    await self.app(scope, receive, send_with_media_headers)
+                    return
 
         await self._deny(scope, receive, send, 401)
 

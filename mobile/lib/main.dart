@@ -685,6 +685,9 @@ Future<void> main() async {
   final crash = CrashNotice(prefs);
   await crash.start();
   final saved = serverOrigin(prefs.getString('active-server') ?? '');
+  if (saved != null) {
+    await DeviceInfo.ensureLocalNetworkAccess(saved.toString());
+  }
   final server = saved;
   AppUpdate? update;
   const updateRepo = String.fromEnvironment('UPDATE_REPO');

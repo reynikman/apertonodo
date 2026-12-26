@@ -117,6 +117,7 @@ ROUTES = [
     ("get", "/v1/admin/users/{id}/devices"),
     ("post", "/v1/admin/users/{id}/devices/{id}/revoke"),
     ("get", "/v1/admin/state"),
+    ("get", "/v1/admin/storage/health"),
 ]
 
 
@@ -631,6 +632,57 @@ def test_revoke_one_device(client: TestClient, postgres_url: str) -> None:
     assert [d["id"] for d in left] == [second]
     r = client.post(f"/v1/admin/users/{anna['id']}/devices/{first}/revoke")
     assert (r.status_code, r.json()) == (404, {"status": "not_found"})
+
+
+def test_web_session_rows_keep_one_device_and_cascade_on_revoke(
+    client: TestClient, postgres_url: str
+) -> None:
+    anna = _add(client, "anna")
+    user_id = uuid.UUID(anna["id"])
+    device_id, parent_digest = _device(postgres_url, anna["id"], "Browser")
+    session_digest = hashlib.sha256(secrets.token_bytes(16)).hexdigest()
+    access_one = hashlib.sha256(secrets.token_bytes(16)).hexdigest()
+    access_two = hashlib.sha256(secrets.token_bytes(16)).hexdigest()
+    ticket_digest = hashlib.sha256(secrets.token_bytes(16)).hexdigest()
+    event = asyncio.Event()
+    client.app.state.revocation_events = {parent_digest: [event]}  # type: ignore[attr-defined]
+    _db(
+        postgres_url,
+        """INSERT INTO web_refresh_sessions
+               (session_hash, user_id, parent_token_hash, idle_expires_at, absolute_expires_at)
+           VALUES ($1, $2, $3, now() + interval '1 day', now() + interval '10 days')""",
+        session_digest,
+        user_id,
+        parent_digest,
+    )
+    for tok in (access_one, access_two):
+        _db(
+            postgres_url,
+            """INSERT INTO web_access_tokens
+                   (token_hash, user_id, session_hash, parent_token_hash, expires_at)
+               VALUES ($1, $2, $3, $4, now() + interval '1 hour')""",
+            tok,
+            user_id,
+            session_digest,
+            parent_digest,
+        )
+    _db(
+        postgres_url,
+        """INSERT INTO web_media_tickets (ticket_hash, user_id, parent_token_hash, expires_at)
+           VALUES ($1, $2, $3, now() + interval '1 hour')""",
+        ticket_digest,
+        user_id,
+        parent_digest,
+    )
+    assert next(u for u in _users(client) if u["username"] == "anna")["devices"] == 1
+    devices = client.get(f"/v1/admin/users/{anna['id']}/devices").json()["devices"]
+    assert [d["id"] for d in devices] == [device_id]
+    assert client.get("/v1/admin/state").json()["devices"] == 1
+    rev = client.post(f"/v1/admin/users/{anna['id']}/devices/{device_id}/revoke")
+    assert (rev.status_code, rev.json()) == (200, {"status": "revoked"})
+    assert event.is_set()
+    for table in ("web_refresh_sessions", "web_access_tokens", "web_media_tickets"):
+        assert _db(postgres_url, f"SELECT count(*) FROM {table} WHERE user_id = $1", user_id) == 0
 
 
 def test_device_is_revoked_only_through_its_owner(

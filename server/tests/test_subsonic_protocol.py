@@ -22,13 +22,22 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from uuid import UUID
 from xml.etree import ElementTree
 
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
-from app.subsonic import SubsonicUser, install_subsonic
+from app.subsonic import (
+    ERRORS,
+    SubsonicContext,
+    SubsonicError,
+    SubsonicRegistry,
+    SubsonicUser,
+    install_subsonic,
+)
 
 NS = "{http://subsonic.org/restapi}"
 PASSWORD = "sesam öffne dich"
@@ -305,3 +314,280 @@ def test_log_has_no_credentials(
         "wrong-key-456",
     ):
         assert secret not in text, secret
+
+
+def _make_app(
+    accounts: Accounts,
+    registry: SubsonicRegistry | None = None,
+    *,
+    database_url: str | None = None,
+) -> tuple[FastAPI, SubsonicRegistry, TestClient]:
+    app = FastAPI()
+    reg = install_subsonic(
+        app,
+        auth=accounts,
+        server_version="0.9.0",
+        database_url=database_url,
+        registry=registry,
+    )
+    return app, reg, TestClient(app)
+
+
+def test_registry_isolation_and_base_methods(accounts: Accounts) -> None:
+    app_a, reg_a, client_a = _make_app(accounts, database_url="postgres://a")
+    reg_b_pre = SubsonicRegistry()
+
+    async def only_a(
+        user: SubsonicUser | None, params: dict[str, str], ctx: SubsonicContext
+    ) -> dict[str, Any]:
+        assert ctx.app is app_a
+        assert ctx.database_url == "postgres://a"
+        return {"source": {"name": "a"}}
+
+    async def only_b_pub(
+        user: SubsonicUser | None, params: dict[str, str], ctx: SubsonicContext
+    ) -> dict[str, Any]:
+        assert user is None
+        return {"source": {"name": "b"}}
+
+    reg_a.register("onlyA", only_a)
+    reg_b_pre.register("onlyB", only_b_pub, public=True)
+    app_b, reg_b, client_b = _make_app(accounts, registry=reg_b_pre)
+
+    base = {"ping", "getLicense", "tokenInfo", "getOpenSubsonicExtensions"}
+    assert reg_a is app_a.state.subsonic_registry
+    assert reg_b is app_b.state.subsonic_registry and reg_b is reg_b_pre
+    assert reg_a.names() == base | {"onlyA"}
+    assert reg_b.names() == base | {"onlyB"}
+    assert reg_a.is_public("getOpenSubsonicExtensions")
+    assert not reg_a.is_public("ping")
+    assert reg_b.is_public("onlyB")
+    assert reg_a.get("onlyB") is None
+    assert reg_b.get("onlyA") is None
+
+    assert _ok(client_a.get("/rest/onlyA", params=BY_KEY))["source"] == {"name": "a"}
+    assert _error(client_b.get("/rest/onlyA", params=BY_KEY))["code"] == 0
+    assert _ok(client_b.get("/rest/onlyB", params={"f": "json"}))["source"] == {
+        "name": "b"
+    }
+    assert _error(client_a.get("/rest/onlyB", params=BY_KEY))["code"] == 0
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        f"apiKey={API_KEY}&apiKey=other",
+        "u=anna&u=boris&p=secret",
+        "u=anna&p=one&p=two",
+        "u=anna&t=aaa&t=bbb",
+        "u=anna&s=111&s=222",
+    ],
+)
+def test_duplicate_conflicting_auth_params_return_43(
+    client: TestClient, accounts: Accounts, query: str
+) -> None:
+    json_resp = client.get(f"/rest/ping?{query}&f=json")
+    assert _error(json_resp)["code"] == 43
+
+    xml_resp = client.get(f"/rest/ping?{query}")
+    assert xml_resp.status_code == 200
+    root = ElementTree.fromstring(xml_resp.content)
+    assert root.attrib["status"] == "failed"
+    [err] = root.findall(f"{NS}error")
+    assert err.attrib["code"] == "43"
+    assert accounts.password_calls == [] and accounts.key_calls == []
+
+    # Same value repeated is not a conflict.
+    same = client.get(f"/rest/ping?apiKey={API_KEY}&apiKey={API_KEY}&f=json")
+    assert _ok(same)["status"] == "ok"
+
+
+def test_duplicate_conflicting_auth_across_query_and_post_body(
+    client: TestClient,
+) -> None:
+    resp = client.post(
+        "/rest/ping",
+        params={"u": "anna", "f": "json"},
+        data={"u": "boris", "p": PASSWORD},
+    )
+    assert _error(resp)["code"] == 43
+
+
+def test_duplicate_conflicting_auth_in_post_body_with_json_format_in_body(
+    client: TestClient, accounts: Accounts
+) -> None:
+    resp = client.post(
+        "/rest/ping",
+        content="f=json&u=anna&u=boris&p=secret",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/json")
+    assert _error(resp)["code"] == 43
+    assert accounts.password_calls == [] and accounts.key_calls == []
+
+    # Same conflict across query and body when f=json is only in the POST body.
+    cross = client.post(
+        "/rest/ping",
+        params={"u": "anna"},
+        data={"u": "boris", "p": PASSWORD, "f": "json"},
+    )
+    assert cross.status_code == 200
+    assert cross.headers["content-type"].startswith("application/json")
+    assert _error(cross)["code"] == 43
+
+    # Default format remains XML when f is absent from both query and body.
+    xml_resp = client.post(
+        "/rest/ping",
+        content="u=anna&u=boris&p=secret",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert xml_resp.status_code == 200
+    root = ElementTree.fromstring(xml_resp.content)
+    assert root.attrib["status"] == "failed"
+    [err] = root.findall(f"{NS}error")
+    assert err.attrib["code"] == "43"
+
+
+def test_text_key_and_none_omission_in_xml_and_json(accounts: Accounts) -> None:
+    _, reg, client = _make_app(accounts)
+
+    async def get_genres(
+        user: SubsonicUser | None, params: dict[str, str], ctx: SubsonicContext
+    ) -> dict[str, Any]:
+        return {
+            "genres": {
+                "genre": [
+                    {
+                        "_text": "Rock",
+                        "songCount": 10,
+                        "albumCount": 2,
+                        "missing": None,
+                    },
+                    {"_text": "Jazz", "songCount": 0, "albumCount": None},
+                    None,
+                ],
+                "emptyAttr": None,
+            }
+        }
+
+    reg.register("getGenres", get_genres)
+
+    json_body = _ok(client.get("/rest/getGenres", params=BY_KEY))
+    assert json_body["genres"] == {
+        "genre": [
+            {"value": "Rock", "songCount": 10, "albumCount": 2},
+            {"value": "Jazz", "songCount": 0},
+        ]
+    }
+
+    xml_params = {k: v for k, v in BY_KEY.items() if k != "f"}
+    xml_resp = client.get("/rest/getGenres", params=xml_params)
+    assert xml_resp.status_code == 200
+    assert "None" not in xml_resp.text
+    root = ElementTree.fromstring(xml_resp.content)
+    [genres_el] = root.findall(f"{NS}genres")
+    assert "emptyAttr" not in genres_el.attrib
+    genre_els = genres_el.findall(f"{NS}genre")
+    assert [(el.text, el.attrib) for el in genre_els] == [
+        ("Rock", {"songCount": "10", "albumCount": "2"}),
+        ("Jazz", {"songCount": "0"}),
+    ]
+
+
+def test_multi_params_and_playback_and_binary_response(accounts: Accounts) -> None:
+    app, reg, client = _make_app(accounts)
+    sentinel_playback = object()
+    app.state.subsonic_playback = sentinel_playback
+
+    async def echo_multi(
+        user: SubsonicUser | None, params: dict[str, str], ctx: SubsonicContext
+    ) -> dict[str, Any]:
+        assert ctx.playback is sentinel_playback
+        return {
+            "echo": {
+                "first": ctx.param("id"),
+                "fallback": ctx.param("absent", "d"),
+                "all": ctx.param_list("id"),
+                "paramFirst": params.get("id"),
+            }
+        }
+
+    async def stream(
+        user: SubsonicUser | None, params: dict[str, str], ctx: SubsonicContext
+    ) -> Response:
+        return Response(content=b"\x00\x01\x02", media_type="audio/mpeg")
+
+    reg.register("echoMulti", echo_multi)
+    reg.register("stream", stream)
+
+    body = _ok(
+        client.get(
+            "/rest/echoMulti",
+            params=[("apiKey", API_KEY), ("f", "json"), ("id", "t1"), ("id", "t2")],
+        )
+    )
+    assert body["echo"] == {
+        "first": "t1",
+        "fallback": "d",
+        "all": ["t1", "t2"],
+        "paramFirst": "t1",
+    }
+
+    binary = client.get("/rest/stream", params=BY_KEY)
+    assert binary.status_code == 200
+    assert binary.headers["content-type"] == "audio/mpeg"
+    assert binary.content == b"\x00\x01\x02"
+
+
+def test_error_codes_50_70_and_user_uuid(accounts: Accounts) -> None:
+    assert ERRORS[50] == "User is not authorized for the given operation."
+    assert ERRORS[70] == "The requested data was not found."
+
+    _, reg, client = _make_app(accounts)
+    valid_uid = "12345678-1234-5678-1234-567812345678"
+
+    async def fail_50(
+        user: SubsonicUser | None, params: dict[str, str], ctx: SubsonicContext
+    ) -> dict[str, Any]:
+        raise SubsonicError(50)
+
+    async def fail_70(
+        user: SubsonicUser | None, params: dict[str, str], ctx: SubsonicContext
+    ) -> dict[str, Any]:
+        raise SubsonicError(70, "Track missing")
+
+    async def check_uuid(
+        user: SubsonicUser | None, params: dict[str, str], ctx: SubsonicContext
+    ) -> dict[str, Any]:
+        mode = ctx.param("mode")
+        if mode == "ok":
+            parsed = ctx.user_uuid(SubsonicUser(id=valid_uid, username="anna"))
+            assert isinstance(parsed, UUID) and str(parsed) == valid_uid
+            return {"uid": {"value": str(parsed)}}
+        if mode == "none":
+            ctx.user_uuid(None)
+        ctx.user_uuid(user)
+        return {}
+
+    reg.register("fail50", fail_50)
+    reg.register("fail70", fail_70)
+    reg.register("checkUuid", check_uuid)
+
+    err50 = _error(client.get("/rest/fail50", params=BY_KEY))
+    assert err50 == {"code": 50, "message": ERRORS[50]}
+
+    err70 = _error(client.get("/rest/fail70", params=BY_KEY))
+    assert err70 == {"code": 70, "message": "Track missing"}
+
+    assert _ok(client.get("/rest/checkUuid", params={**BY_KEY, "mode": "ok"}))[
+        "uid"
+    ] == {"value": valid_uid}
+    assert (
+        _error(client.get("/rest/checkUuid", params={**BY_KEY, "mode": "none"}))["code"]
+        == 50
+    )
+    assert (
+        _error(client.get("/rest/checkUuid", params={**BY_KEY, "mode": "bad"}))["code"]
+        == 50
+    )

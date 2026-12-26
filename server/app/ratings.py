@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
@@ -202,6 +202,14 @@ async def ratings_of(request: Request, body: RatingsOfIn) -> Any:
         await conn.close()
 
 
+_RATINGS_ORDER_BY: dict[str, str] = {
+    "rated_desc": "rated_at DESC, canonical_key ASC",
+    "stars_desc": "stars DESC, rated_at DESC, canonical_key ASC",
+    "title_asc": "lower(title) ASC, lower(artist) ASC, canonical_key ASC",
+    "artist_asc": "lower(artist) ASC, lower(title) ASC, canonical_key ASC",
+}
+
+
 @router.get("/v1/ratings")
 async def list_ratings(
     request: Request,
@@ -209,6 +217,9 @@ async def list_ratings(
     disliked: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    sort: Literal["rated_desc", "stars_desc", "title_asc", "artist_asc"] | None = Query(
+        default=None
+    ),
 ) -> Any:
     try:
         ratings, conn = await _open(request)
@@ -218,22 +229,32 @@ async def list_ratings(
         user_id = _owner(request)
         if disliked:
             where_clause = "user_id = $1 AND disliked = true"
+            order_sql = (
+                _RATINGS_ORDER_BY[sort]
+                if sort is not None
+                else _RATINGS_ORDER_BY["rated_desc"]
+            )
             count_args: list[Any] = [user_id]
             rows_args: list[Any] = [user_id, offset, limit]
             fetch_query = f"""
                 SELECT * FROM ratings
                 WHERE {where_clause}
-                ORDER BY rated_at DESC, canonical_key
+                ORDER BY {order_sql}
                 OFFSET $2 LIMIT $3
             """
         else:
             where_clause = "user_id = $1 AND disliked = false AND stars >= $2"
+            order_sql = (
+                _RATINGS_ORDER_BY[sort]
+                if sort is not None
+                else _RATINGS_ORDER_BY["stars_desc"]
+            )
             count_args = [user_id, min_stars]
             rows_args = [user_id, min_stars, offset, limit]
             fetch_query = f"""
                 SELECT * FROM ratings
                 WHERE {where_clause}
-                ORDER BY stars DESC, rated_at DESC, canonical_key
+                ORDER BY {order_sql}
                 OFFSET $3 LIMIT $4
             """
 

@@ -333,7 +333,13 @@ void main() {
       allowMobile: () async => true,
     );
     await d.download(feedUrl: feed, guid: guid, enclosureUrl: audio);
-    await pumpAsync();
+    for (
+      var i = 0;
+      i < 400 && d.stateOf(feed, guid) != EpisodeDownloadState.failed;
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
     expect(d.stateOf(feed, guid), EpisodeDownloadState.failed);
     expect(store.commits, isEmpty);
   });

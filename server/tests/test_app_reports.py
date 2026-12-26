@@ -203,3 +203,132 @@ def test_no_mobile_dsn_says_reports_are_off(
     assert response.json() == {"status": "reports_off"}
     _wait(glitchtip, 1)
     assert glitchtip == []
+
+
+def test_web_and_desktop_reports_reach_project(
+    glitchtip: list[tuple[str, bytes]],
+) -> None:
+    web_body = {
+        "kind": "web_js_error",
+        "screen": "home",
+        "app_version": "0.1.0",
+        "os": "macOS",
+        "frames": [{"function": "window.onerror", "file": "web:app.js", "line": 42}],
+    }
+    desktop_body = {
+        "kind": "desktop_probe_failed",
+        "screen": "connect",
+        "app_version": "0.1.0",
+        "os": "macOS",
+        "frames": [{"function": "probe_server_health", "file": "desktop:lib.rs", "line": 12}],
+    }
+    with _client() as client:
+        res_web = _post(client, web_body)
+        assert res_web.status_code == 202, res_web.text
+        res_desk = _post(client, desktop_body)
+        assert res_desk.status_code == 202, res_desk.text
+    _wait(glitchtip, 5)
+    sent = b"\n".join(body for _, body in glitchtip).decode("utf-8", "replace")
+    assert "web_js_error" in sent
+    assert "web:app.js" in sent
+    assert "desktop_probe_failed" in sent
+    assert "desktop:lib.rs" in sent
+
+
+def test_single_sentry_client_reused_across_reports(
+    monkeypatch: pytest.MonkeyPatch,
+    glitchtip: list[tuple[str, bytes]],
+) -> None:
+    """P1-07: One Sentry Client is created and reused across the application lifecycle."""
+    import app.app_reports as app_reports_mod
+
+    created = 0
+    real_client = app_reports_mod.Client
+
+    def counting_client(*args: object, **kwargs: object) -> object:
+        nonlocal created
+        created += 1
+        return real_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(app_reports_mod, "Client", counting_client)
+
+    with _client() as client:
+        for i in range(3):
+            body = {
+                **GOOD,
+                "kind": f"web_js_error_{i}",
+                "frames": [{"function": "fn", "file": "web:app.js", "line": i + 1}],
+            }
+            resp = _post(client, body)
+            assert resp.status_code == 202, resp.text
+            assert resp.json()["status"] == "accepted"
+
+    assert created == 1, f"expected 1 lifecycle Client, got {created}"
+    _wait(glitchtip, 5)
+    assert len(glitchtip) >= 1
+
+
+def test_duplicate_reports_are_deduplicated_and_quotas_enforced(
+    monkeypatch: pytest.MonkeyPatch,
+    glitchtip: list[tuple[str, bytes]],
+) -> None:
+    """P1-07: Identical events deduplicate and per-user / global quotas return 429 + Retry-After."""
+    monkeypatch.setenv("APP_REPORTS_USER_QUOTA", "4")
+    monkeypatch.setenv("APP_REPORTS_GLOBAL_QUOTA", "5")
+    monkeypatch.setenv("APP_REPORTS_WINDOW_S", "300")
+    monkeypatch.setenv("APP_REPORTS_DEDUP_WINDOW_S", "60")
+
+    with _client() as client:
+        r1 = _post(client, GOOD)
+        assert r1.status_code == 202
+        assert r1.json() == {"status": "accepted"}
+
+        # Exact duplicate within dedup window -> 202 deduplicated (does not re-send)
+        r2 = _post(client, GOOD)
+        assert r2.status_code == 202
+        assert r2.json() == {"status": "deduplicated"}
+
+        # Two distinct events consume remaining user quota (total 4 hits)
+        r3 = _post(client, {**GOOD, "kind": "play.timeout"})
+        assert r3.status_code == 202 and r3.json() == {"status": "accepted"}
+        r4 = _post(client, {**GOOD, "kind": "play.decode"})
+        assert r4.status_code == 202 and r4.json() == {"status": "accepted"}
+
+        # 5th request from same subject exceeds per-user quota -> 429 with Retry-After
+        r5 = _post(client, {**GOOD, "kind": "play.overflow"})
+        assert r5.status_code == 429
+        assert r5.json() == {"status": "rate_limited"}
+        assert int(r5.headers["retry-after"]) >= 1
+
+    _wait(glitchtip, 5)
+    sent_bodies = [body.decode("utf-8", "replace") for _, body in glitchtip]
+    assert sum(1 for s in sent_bodies if "play.no_source" in s) == 1
+    assert all("play.overflow" not in s for s in sent_bodies)
+
+
+def test_global_quota_caps_total_reports_across_distinct_users(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-07: Global budget caps flood even across multiple distinct users."""
+    from app.app_reports import AppReport, ReportDispatcher
+
+    now = [1000.0]
+    disp = ReportDispatcher(
+        user_quota=10,
+        global_quota=2,
+        quota_window_s=60.0,
+        dedup_window_s=60.0,
+        clock=lambda: now[0],
+    )
+    try:
+        # Use unreachable local port so no real network dependency
+        dsn = f"http://{'b' * 32}@127.0.0.1:9/4"
+        s1, p1, _ = disp.submit(dsn, "user:u1", AppReport.model_validate({**GOOD, "kind": "err.one"}))
+        s2, p2, _ = disp.submit(dsn, "user:u2", AppReport.model_validate({**GOOD, "kind": "err.two"}))
+        s3, p3, h3 = disp.submit(dsn, "user:u3", AppReport.model_validate({**GOOD, "kind": "err.three"}))
+        assert s1 == 202 and p1["status"] == "accepted"
+        assert s2 == 202 and p2["status"] == "accepted"
+        assert s3 == 429 and p3["status"] == "rate_limited"
+        assert int(h3["Retry-After"]) >= 1
+    finally:
+        disp.close(timeout=0.2)

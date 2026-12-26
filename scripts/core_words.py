@@ -18,6 +18,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CORE_PATHS = (
     "server/app",
     "server/tests",
+    "desktop/ui",
+    "desktop/src-tauri/src",
+    "desktop/src-tauri/Cargo.toml",
+    "desktop/src-tauri/tauri.conf.json",
     "mobile/lib",
     "mobile/test",
     "mobile/integration_test",
@@ -33,6 +37,7 @@ SKIP_DIRS = {
     ".dart_tool",
     "node_modules",
     "__pycache__",
+    "target",
 }
 
 SAFE_IDENTIFIERS = {

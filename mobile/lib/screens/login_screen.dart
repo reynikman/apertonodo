@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../auth/foreign_login.dart';
 import '../auth/login.dart';
 import '../auth/login_errors.dart';
+import '../device_info.dart';
 import '../l10n/l10n.dart';
 import '../server_kind.dart';
 import '../theme.dart';
@@ -192,6 +193,7 @@ class _LoginWizardState extends State<LoginWizard> {
       _differ = false;
     });
     try {
+      await DeviceInfo.ensureLocalNetworkAccess(_server!.toString());
       final user = _username.text.trim();
       final kind = _kind;
       if (kind == ServerKind.subsonic || kind == ServerKind.jellyfin) {

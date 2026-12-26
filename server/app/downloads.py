@@ -61,13 +61,18 @@ class Downloads:
         acquire: Callable[[str, str], Awaitable[dict[str, Any]]],
         prepare: Callable[[dict[str, Any]], Awaitable[tuple[Path, str] | Future[Path | None] | None]],
         pin: Callable[[str, bool], Awaitable[None]] | None = None,
+        is_bad_asset: Callable[[str], bool] | None = None,
     ) -> None:
         self.pin = pin
+        self.is_bad_asset = is_bad_asset
         self.database_url = database_url
         self.poll_s = poll_s
         self.acquire = acquire
         self.prepare = prepare
         self.encoding: dict[int, Future[Path | None]] = {}
+
+    def _is_bad(self, asset: Any) -> bool:
+        return bool(asset) and self.is_bad_asset is not None and self.is_bad_asset(str(asset))
 
     @asynccontextmanager
     async def connect(self) -> AsyncIterator[Any]:
@@ -113,13 +118,41 @@ class Downloads:
         return dict(updated)
 
     async def finish(self, row: dict[str, Any], path: Path, format_: str) -> None:
+        asset = row.get("asset")
+
+        async def _abort_quarantined() -> None:
+            await asyncio.to_thread(path.unlink, missing_ok=True)
+            await self.fail(row, "asset quarantined")
+
+        if self._is_bad(asset):
+            await _abort_quarantined()
+            return
         size = await asyncio.to_thread(lambda: path.stat().st_size)
+        if self._is_bad(asset):
+            await _abort_quarantined()
+            return
+        quarantined_before = False
+        quarantined_after = False
         async with self.connect() as conn:
-            await conn.execute(
-                """UPDATE downloads SET state = 'ready', media_path = $2, format = $3, bytes = $4
-                   WHERE id = $1 AND state = 'preparing'""",
-                row["id"], str(path), format_, size,
-            )
+            if self._is_bad(asset):
+                quarantined_before = True
+            else:
+                await conn.execute(
+                    """UPDATE downloads SET state = 'ready', media_path = $2, format = $3, bytes = $4
+                       WHERE id = $1 AND state = 'preparing'""",
+                    row["id"], str(path), format_, size,
+                )
+                if self._is_bad(asset):
+                    await conn.execute(
+                        """UPDATE downloads SET state = 'failed', format = NULL, bytes = NULL
+                           WHERE id = $1 AND state = 'ready'""",
+                        row["id"],
+                    )
+                    quarantined_after = True
+        if quarantined_before:
+            await _abort_quarantined()
+        elif quarantined_after:
+            await asyncio.to_thread(path.unlink, missing_ok=True)
 
     async def fail(self, row: dict[str, Any], reason: str) -> None:
         async with self.connect() as conn:
@@ -210,8 +243,12 @@ def install_downloads(
     acquire: Callable[[str, str], Awaitable[dict[str, Any]]],
     prepare: Callable[[dict[str, Any]], Awaitable[tuple[Path, str] | Future[Path | None] | None]],
     pin: Callable[[str, bool], Awaitable[None]] | None = None,
+    is_bad_asset: Callable[[str], bool] | None = None,
 ) -> Downloads:
-    downloads = Downloads(database_url, poll_s=poll_s, acquire=acquire, prepare=prepare, pin=pin)
+    downloads = Downloads(
+        database_url, poll_s=poll_s, acquire=acquire, prepare=prepare, pin=pin,
+        is_bad_asset=is_bad_asset,
+    )
     access = logging.getLogger("uvicorn.access")
     if not any(isinstance(item, DownloadAccessFilter) for item in access.filters):
         access.addFilter(DownloadAccessFilter())
@@ -257,8 +294,23 @@ def install_downloads(
                 return JSONResponse({"status": "not_found"}, status_code=404)
             if row["state"] != "ready":
                 return JSONResponse({"state": row["state"]}, status_code=409)
+            async def _reject_if_bad() -> Response | None:
+                if not downloads._is_bad(row["asset"]):
+                    return None
+                async with downloads.connect() as conn:
+                    await conn.execute(
+                        """UPDATE downloads SET state = 'failed', format = NULL, bytes = NULL
+                           WHERE id = $1 AND state = 'ready'""",
+                        row["id"],
+                    )
+                return JSONResponse({"status": "asset_quarantined"}, status_code=409)
+
+            if (rejected := await _reject_if_bad()) is not None:
+                return rejected
             path = Path(row["media_path"])
             stat = await asyncio.to_thread(path.stat)
+            if (rejected := await _reject_if_bad()) is not None:
+                return rejected
             return FileResponse(path, media_type=MEDIA_TYPES[row["format"]], stat_result=stat)
         except Unavailable:
             return JSONResponse({"status": "downloads_unavailable"}, status_code=503)

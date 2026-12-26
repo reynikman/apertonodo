@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ MIN_PASSWORD = 8
 MAX_PASSWORD = 1024
 _MAX_BODY = 16384
 _STORAGE_KEYS = ("total_bytes", "free_bytes", "cache_bytes")
+_DEFAULT_STORAGE_LOW_BYTES = 2 * 1024**3
+_DEFAULT_STORAGE_CRITICAL_BYTES = 512 * 1024**2
 # FT-856: invite codes — no 0/O, 1/I/L, so a code read aloud is typed right.
 INVITE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 INVITE_DAYS = 7
@@ -46,6 +49,7 @@ class _Admin:
     database_url: str | None
     api_key: str | None
     storage: Callable[[], Any] | None
+    cache_stats: Callable[[], Any] | None = None
 
 
 def _reply(body: Any, status: int = 200) -> JSONResponse:
@@ -373,6 +377,73 @@ def _space(probe: Callable[[], Any] | None) -> dict[str, int] | None:
     return out
 
 
+def _env_bytes(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def _storage_thresholds() -> tuple[int, int]:
+    low = _env_bytes("STORAGE_LOW_BYTES", _DEFAULT_STORAGE_LOW_BYTES)
+    critical = _env_bytes("STORAGE_CRITICAL_BYTES", _DEFAULT_STORAGE_CRITICAL_BYTES)
+    if critical > low:
+        critical = low
+    return low, critical
+
+
+def _cache_no_space_count(probe: Callable[[], Any] | None) -> int:
+    if probe is None:
+        return 0
+    try:
+        data = probe()
+        value = data.get("no_space_count") if isinstance(data, dict) else None
+    except Exception:
+        return 0
+    return value if type(value) is int and value >= 0 else 0
+
+
+async def storage_health(
+    request: Request, conn: asyncpg.Connection, ids: dict[str, UUID]
+) -> JSONResponse:
+    settings: _Admin = request.app.state.admin
+    storage = await asyncio.to_thread(_space, settings.storage)
+    low_bytes, critical_bytes = _storage_thresholds()
+    no_space_count = await asyncio.to_thread(
+        _cache_no_space_count, settings.cache_stats
+    )
+    if storage is None:
+        status = "unknown"
+        total_bytes: int | None = None
+        free_bytes: int | None = None
+        cache_bytes: int | None = None
+    else:
+        total_bytes = storage["total_bytes"]
+        free_bytes = storage["free_bytes"]
+        cache_bytes = storage["cache_bytes"]
+        if free_bytes <= critical_bytes:
+            status = "critical"
+        elif free_bytes <= low_bytes:
+            status = "low"
+        else:
+            status = "ok"
+    return _reply(
+        {
+            "status": status,
+            "total_bytes": total_bytes,
+            "free_bytes": free_bytes,
+            "cache_bytes": cache_bytes,
+            "low_threshold_bytes": low_bytes,
+            "critical_threshold_bytes": critical_bytes,
+            "cache_no_space_count": no_space_count,
+        }
+    )
+
+
 async def server_state(
     request: Request, conn: asyncpg.Connection, ids: dict[str, UUID]
 ) -> JSONResponse:
@@ -415,6 +486,7 @@ router.add_api_route(
     methods=["POST"],
 )
 router.add_api_route("/state", _guarded(server_state), methods=["GET"])
+router.add_api_route("/storage/health", _guarded(storage_health), methods=["GET"])
 
 
 def install_admin(
@@ -423,6 +495,7 @@ def install_admin(
     database_url: str | None,
     api_key: str | None = None,
     storage: Callable[[], Any] | None = None,
+    cache_stats: Callable[[], Any] | None = None,
 ) -> None:
-    app.state.admin = _Admin(database_url, api_key, storage)
+    app.state.admin = _Admin(database_url, api_key, storage, cache_stats)
     app.include_router(router)

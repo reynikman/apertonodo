@@ -1,0 +1,739 @@
+/* Auth, Home, Browse, Search, Artist, and Album view styles (Dark Obsidian 2.0). */
+
+.auth-card {
+  max-width: 440px;
+  margin: 40px auto;
+  padding: 28px;
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 20px;
+}
+
+.auth-brand-logo {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  flex: 0 0 48px;
+}
+
+.auth-brand-text {
+  min-width: 0;
+}
+
+.auth-brand-text .screen-title {
+  margin: 0;
+  font-size: 22px;
+  line-height: 26px;
+}
+
+.auth-subtitle {
+  margin: 4px 0 0;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 20px;
+}
+
+.auth-tab {
+  min-height: 44px;
+  border-radius: 12px;
+  background: var(--surfaceRaised);
+  border: 1px solid var(--border);
+  color: var(--textSecondary);
+}
+
+.auth-tab[aria-selected="true"] {
+  background: var(--navItemActive);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-label {
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 500;
+  color: var(--textSecondary);
+}
+
+.auth-input {
+  width: 100%;
+  min-height: 48px;
+}
+
+.auth-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--textMuted);
+}
+
+.auth-alert {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--error);
+  background: var(--surfaceRaised);
+}
+
+.auth-submit {
+  width: 100%;
+  min-height: 48px;
+  margin-top: 4px;
+}
+
+/* Home quick 2x4 tiles (Spotify ergonomics in Dark Obsidian 2.0) */
+.home-welcome {
+  background: linear-gradient(180deg, var(--cardGradTop), var(--cardGradBot));
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 24px;
+  margin-bottom: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.home-welcome-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 24px;
+}
+
+@media (min-width: 1280px) {
+  .quick-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.quick-tile {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 58px;
+  padding: 0 12px 0 0;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surfaceRaised);
+  color: var(--textPrimary);
+  text-align: left;
+  overflow: hidden;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.quick-tile:hover {
+  background: var(--navItemActive);
+  border-color: var(--borderStrong);
+}
+
+.quick-tile-art {
+  width: 58px;
+  height: 58px;
+  flex: 0 0 58px;
+  object-fit: cover;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--navItemActive);
+  color: var(--accent);
+}
+
+.quick-tile-art-accent {
+  background: var(--accentSoft);
+  color: var(--accent);
+}
+
+.quick-tile-body {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.quick-tile-title {
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--textPrimary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-tile-sub {
+  font-size: 12px;
+  line-height: 15px;
+  color: var(--textSecondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Section headers & horizontal shelves */
+.section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 24px 0 12px;
+}
+
+.section-head .section-title {
+  margin: 0;
+}
+
+.section-link {
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--textSecondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.section-link:hover {
+  color: var(--textPrimary);
+  background: var(--surfaceRaised);
+}
+
+.shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
+  gap: 14px;
+}
+
+.media-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--cardGradTop), var(--cardGradBot));
+  color: var(--textPrimary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.media-tile:hover {
+  background: var(--surfaceRaised);
+  border-color: var(--borderStrong);
+}
+
+.media-tile-art-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.media-tile-art {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  border-radius: 10px;
+}
+
+.media-tile-art.cover-fallback {
+  font-size: 36px;
+}
+
+.media-tile-art-round {
+  border-radius: 999px;
+}
+
+.media-tile-play {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--accent);
+  color: var(--background);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.15s ease, transform 0.15s ease, background-color 0.12s ease;
+  box-shadow: 0 6px 16px var(--shadow);
+}
+
+.media-tile:hover .media-tile-play,
+.media-tile:focus-visible .media-tile-play {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.media-tile-play:hover {
+  background: var(--accentHighlight);
+  color: var(--inkOnLight);
+}
+
+.media-tile-title {
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--textPrimary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.media-tile-sub {
+  font-size: 12.5px;
+  line-height: 16px;
+  color: var(--textSecondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Catalog sections & photo genre cards (10 music + Podcasts/Books + 13 obsidian fallback) */
+.catalog-section {
+  margin-bottom: 24px;
+}
+
+.catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(146px, 1fr));
+  gap: 12px;
+}
+
+.browse-spotlight-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.genre-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (min-width: 720px) {
+  .genre-grid {
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  }
+}
+
+.genre-card {
+  position: relative;
+  min-height: 96px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 4px;
+  text-align: left;
+  background: linear-gradient(180deg, var(--cardGradTop), var(--cardGradBot));
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  color: var(--textPrimary);
+  overflow: hidden;
+  cursor: pointer;
+  transition: border-color 0.14s ease, transform 0.12s ease;
+}
+
+.genre-card:hover {
+  border-color: var(--borderStrong);
+}
+
+.genre-card.is-active {
+  border-color: var(--accent);
+}
+
+.genre-card-photo {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 0;
+}
+
+.genre-card-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.genre-card-icon {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2;
+  color: var(--textSecondary);
+  opacity: 0.7;
+}
+
+.genre-card-name,
+.genre-card-count {
+  position: relative;
+  z-index: 2;
+}
+
+.genre-card-name {
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 700;
+  color: var(--textPrimary);
+}
+
+.genre-card-count {
+  font-size: 12px;
+  color: var(--textSecondary);
+}
+
+.genre-card.is-active .genre-card-name {
+  color: var(--accent);
+}
+
+/* Letter filter chips */
+.chip-row {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 4px 0 12px;
+}
+
+/* Artist & Album cards */
+.artist-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--cardGradTop), var(--cardGradBot));
+  color: var(--textPrimary);
+  text-align: center;
+  cursor: pointer;
+}
+
+.artist-card:hover {
+  background: var(--surfaceRaised);
+  border-color: var(--borderStrong);
+}
+
+.artist-card .avatar,
+.artist-card .cover,
+.artist-card img {
+  width: 96px;
+  height: 96px;
+  flex: 0 0 96px;
+  border-radius: 999px;
+  object-fit: cover;
+  font-size: 28px;
+}
+
+.artist-card-name {
+  width: 100%;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.catalog-load-more {
+  margin-top: 16px;
+}
+
+/* Search view */
+.search-form {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.search-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.search-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 16px;
+  padding: 8px;
+  border-radius: 14px;
+  background: var(--surfaceRaised);
+  border: 1px solid var(--border);
+}
+
+.suggestion-item {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--textPrimary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.suggestion-item:hover {
+  background: var(--navItemActive);
+  color: var(--accent);
+}
+
+/* Track rows */
+.track-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.track-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.track-row.is-unavailable {
+  opacity: 0.38;
+}
+
+.track-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.track-row-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.track-row-text .track-title,
+.track-row-text .track-artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.track-action-btn,
+.track-fav-btn {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 999px;
+}
+
+.track-fav-btn[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+/* Artist & Album Hero headers */
+.catalog-back-btn {
+  margin-bottom: 14px;
+}
+
+.artist-hero,
+.album-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px;
+  padding: 20px;
+  margin-bottom: 24px;
+  border-radius: 20px;
+  background: linear-gradient(180deg, var(--cardGradTop), var(--cardGradBot));
+  border: 1px solid var(--border);
+}
+
+.artist-hero .avatar,
+.artist-hero .artist-hero-photo {
+  width: 140px;
+  height: 140px;
+  flex: 0 0 140px;
+  border-radius: 999px;
+  object-fit: cover;
+  font-size: 40px;
+}
+
+.album-hero .cover-lg {
+  width: 164px;
+  height: 164px;
+  border-radius: 14px;
+  font-size: 42px;
+}
+
+.artist-hero-meta,
+.album-hero-meta {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.artist-hero-meta .screen-title,
+.album-hero-meta .screen-title {
+  margin: 0;
+}
+
+.artist-photo-credit {
+  margin: 0;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--textSecondary);
+}
+
+.album-artist-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--textSecondary);
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-link {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--textSecondary);
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.btn-link:hover {
+  color: var(--accent);
+}
+
+.album-artist-link:hover {
+  color: var(--accent);
+}
+
+.album-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 14px;
+}
+
+.album-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--cardGradTop), var(--cardGradBot));
+  color: var(--textPrimary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.album-card:hover {
+  background: var(--surfaceRaised);
+  border-color: var(--borderStrong);
+}
+
+.album-card .cover-lg {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1 / 1;
+}
+
+.album-card-title {
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.album-card-year {
+  font-size: 12px;
+  color: var(--textSecondary);
+}
+
+/* Skeleton loading blocks (no layout shift) */
+.skeleton-tile {
+  min-height: 58px;
+  border-radius: 10px;
+  background: var(--surfaceRaised);
+  border: 1px solid var(--border);
+  opacity: 0.6;
+}
+
+.skeleton-card {
+  min-height: 196px;
+  border-radius: 14px;
+  background: var(--surfaceRaised);
+  border: 1px solid var(--border);
+  opacity: 0.55;
+}
