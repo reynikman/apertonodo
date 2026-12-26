@@ -16,15 +16,15 @@ The list of extensions: [github.com/apertono/extensions](https://github.com/aper
   Three come with the install: `folder` (your music folder), `archive` (Internet Archive) and
   `lyrics` (LRCLIB lyrics). More extensions, including source extensions: https://github.com/apertono/extensions
 - **Accounts.** Every person has a name and a password. No ads, no third-party analytics or tracking.
-- **Web, Desktop & OpenSubsonic.** Built-in Web / PWA player at `/app/` with persistent sessions, M3U8/XSPF playlist export, and optional privacy-safe client error reports (`POST /v1/reports`), thin Tauri v2 desktop wrapper (`desktop/`, `v0.1.0` for macOS & Windows with `/v1/health` pre-check, cancelable connect, local diagnostic log, and macOS Local Network helper), and OpenSubsonic API at `/rest/`.
+- **Web, Desktop & OpenSubsonic.** Built-in Web / PWA player at `/app/` with persistent sessions, M3U8/XSPF playlist export, and optional privacy-safe client error reports (`POST /v1/reports`), thin Tauri v2 desktop wrapper (`v0.9.7` for macOS & Windows from GitHub Releases with `/v1/health` pre-check, cancelable connect, local diagnostic log, and macOS Local Network helper), and OpenSubsonic API at `/rest/`.
 
-## Status: v0.1.0 (pre-1.0)
+## Status: v0.9.7-beta (pre-1.0)
 
-Version `0.1.0` (server `0.1.0`, Desktop `0.1.0`, Android APK `0.9.0+2` — see
-[docs/release-notes-0.1.0.md](docs/release-notes-0.1.0.md)) is running in production.
+Version `v0.9.7-beta` (server, Web / PWA `/app/`, Desktop `0.9.7`, Android APK `0.9.7-beta+3` — see
+[docs/release-notes-0.9.7-beta.md](docs/release-notes-0.9.7-beta.md)) is running in production.
 What works: catalog search, Play, your music folder, extensions, accounts, playlists,
 M3U8/XSPF export, local dislike blacklist, history, podcasts, audiobooks, built-in
-Web / PWA player (`/app/`), Desktop app (`desktop/`), and OpenSubsonic API (`/rest/`).
+Web / PWA player (`/app/`), Desktop app (macOS & Windows in GitHub Releases), and OpenSubsonic API (`/rest/`).
 
 Not ready yet for `1.0`:
 

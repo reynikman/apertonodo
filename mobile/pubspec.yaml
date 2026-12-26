@@ -18,7 +18,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # of the product and file versions while build-number is used as the build suffix.
 # Beta is 0.x (owner, 02.10.2026: "if this is a beta, shouldn't it be 0.9.0?"); 1.0.0 means leaving beta.
 # The number after "+" (versionCode) only grows: Android will not install a lower one over it.
-version: 0.9.0+2
+version: 0.9.7-beta+3
 
 environment:
   sdk: ^3.12.0
