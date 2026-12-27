@@ -14,9 +14,7 @@ from not_in_slice import missing
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "21aff12880"
-BASE_OVERRIDES: dict[str, str] = {}
-# Docs intentionally updated after the English translation baseline; verified by dedicated assertions below.
-UPDATED_AFTER_TRANSLATION = {"docs/reverse-proxy.md"}
+BASE_OVERRIDES = {"docs/reverse-proxy.md": "c8f1d6c4"}
 DOCS = [
     "docs/logs.md",
     "docs/live-sources.md",
@@ -65,8 +63,6 @@ def test_document_reads_in_english(doc: str) -> None:
 def test_commands_in_fenced_blocks_are_untouched(doc: str) -> None:
     if missing(doc):
         pytest.skip(f"not in public slice: {doc}")
-    if doc in UPDATED_AFTER_TRANSLATION:
-        pytest.skip(f"intentionally updated after translation baseline: {doc}")
     base = BASE_OVERRIDES.get(doc, BASE)
     shown = subprocess.run(
         ["git", "show", f"{base}:{doc}"],
