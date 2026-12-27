@@ -27,7 +27,7 @@ void main() {
       'accentSoft': (ApertonoColors.accentSoft, 0x24E5A93B),
       'textPrimary': (ApertonoColors.textPrimary, 0xFFFFFFFF),
       'textSecondary': (ApertonoColors.textSecondary, 0xFF8C93A4),
-      'textMuted': (ApertonoColors.textMuted, 0xFF5D6574),
+      'textMuted': (ApertonoColors.textMuted, 0xFF848C9C),
       'error': (ApertonoColors.error, 0xFFFFB4AB),
     };
     for (final MapEntry(key: name, value: (color, argb)) in expected.entries) {

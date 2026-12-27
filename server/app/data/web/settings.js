@@ -9,7 +9,22 @@ function formatTimestamp(value) {
   if (!value) return "";
   const ts = Date.parse(String(value));
   if (!Number.isFinite(ts)) return String(value);
-  return new Date(ts).toISOString().slice(0, 16).replace("T", " ");
+  const d = new Date(ts);
+  try {
+    if (typeof d.toLocaleString === "function") {
+      const locale = getLang() === "ru" ? "ru-RU" : "en-US";
+      return d.toLocaleString(locale, {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    }
+  } catch {
+    // Fallback to ISO format when locale formatting is unavailable.
+  }
+  return d.toISOString().slice(0, 16).replace("T", " ");
 }
 
 function errorText(err) {
@@ -66,15 +81,31 @@ export function mountSettingsView(root, ctx = {}) {
   let loading = true;
   let loadSeq = 0;
   let keys = [];
+  let devices = [];
+  let devicesLoading = false;
   const createdDuringLoad = new Map();
   const revokedKeyIds = new Set();
   let createdKey = null;
   let noteText = "";
   let noteKind = "";
+  let passwordNoteText = "";
+  let passwordNoteKind = "";
+  let accountNoteText = "";
+  let accountNoteKind = "";
 
   function setNote(message, kind = "") {
     noteText = message || "";
     noteKind = kind || "";
+  }
+
+  function setPasswordNote(message, kind = "") {
+    passwordNoteText = message || "";
+    passwordNoteKind = kind || "";
+  }
+
+  function setAccountNote(message, kind = "") {
+    accountNoteText = message || "";
+    accountNoteKind = kind || "";
   }
 
   function nextSignal() {
@@ -114,6 +145,26 @@ export function mountSettingsView(root, ctx = {}) {
     return [...byId.values()];
   }
 
+  async function loadDevices(signal) {
+    if (!api || typeof api.getDevices !== "function") {
+      devices = [];
+      devicesLoading = false;
+      return;
+    }
+    devicesLoading = true;
+    try {
+      const res = await api.getDevices({ signal });
+      if (disposed) return;
+      devices = Array.isArray(res) ? res : (res && Array.isArray(res.devices) ? res.devices : []);
+      devicesLoading = false;
+      render();
+    } catch (err) {
+      if (disposed || (err && err.name === "AbortError")) return;
+      devicesLoading = false;
+      render();
+    }
+  }
+
   async function loadKeys() {
     if (!api || typeof api.getSubsonicKeys !== "function") {
       loading = false;
@@ -125,6 +176,7 @@ export function mountSettingsView(root, ctx = {}) {
     loading = true;
     render();
     const signal = nextSignal();
+    loadDevices(signal);
     try {
       const res = await api.getSubsonicKeys({ signal });
       if (disposed || seq !== loadSeq) return;
@@ -148,7 +200,7 @@ export function mountSettingsView(root, ctx = {}) {
         "button",
         {
           type: "button",
-          class: "settings-lang-btn",
+          class: "btn settings-lang-btn",
           dataset: { lang: code },
           "aria-pressed": String(active === code),
           onClick: () => {
@@ -272,6 +324,19 @@ export function mountSettingsView(root, ctx = {}) {
         "table",
         { class: "key-table" },
         el(
+          "thead",
+          null,
+          el(
+            "tr",
+            null,
+            el("th", { scope: "col", text: t("settingsSubsonicKeyLabel") }),
+            el("th", { scope: "col", text: t("settingsSubsonicKeyColPrefix") }),
+            el("th", { scope: "col", text: t("settingsSubsonicKeyColCreated") }),
+            el("th", { scope: "col", text: t("settingsSubsonicKeyColLastUsed") }),
+            el("th", { scope: "col", text: t("settingsSubsonicKeyColActions") }),
+          ),
+        ),
+        el(
           "tbody",
           null,
           ...rows,
@@ -393,6 +458,132 @@ export function mountSettingsView(root, ctx = {}) {
     );
   }
 
+  function renderPasswordCard() {
+    if (!api || typeof api.changePassword !== "function") return null;
+    const oldInput = el("input", {
+      type: "password",
+      name: "old_password",
+      autocomplete: "current-password",
+      required: true,
+      placeholder: t("settingsPasswordCurrent"),
+      "aria-label": t("settingsPasswordCurrent"),
+    });
+    const newInput = el("input", {
+      type: "password",
+      name: "new_password",
+      autocomplete: "new-password",
+      minlength: "8",
+      required: true,
+      placeholder: t("settingsPasswordNew"),
+      "aria-label": t("settingsPasswordNew"),
+    });
+    const submitBtn = el("button", { type: "submit", class: "btn-primary" }, t("settingsPasswordSubmit"));
+    const form = el(
+      "form",
+      {
+        class: "library-form",
+        dataset: { form: "change-password" },
+        onSubmit: async (ev) => {
+          if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+          const oldPw = String(oldInput.value || "");
+          const newPw = String(newInput.value || "");
+          if (!oldPw || !newPw) return;
+          submitBtn.disabled = true;
+          setPasswordNote("");
+          try {
+            await api.changePassword(oldPw, newPw);
+            if (disposed) return;
+            oldInput.value = "";
+            newInput.value = "";
+            setPasswordNote(t("settingsPasswordChanged"), "ok");
+            render();
+          } catch (err) {
+            if (disposed) return;
+            const st = err && typeof err.status === "number" ? err.status : 0;
+            const code = err && err.code ? String(err.code).toLowerCase() : "";
+            if (st === 403 || code === "wrong_password") {
+              setPasswordNote(t("settingsPasswordWrong"), "error");
+            } else if (st === 422 || code === "weak_password") {
+              setPasswordNote(t("authWeakPassword"), "error");
+            } else {
+              setPasswordNote(errorText(err), "error");
+            }
+            render();
+          } finally {
+            submitBtn.disabled = false;
+          }
+        },
+      },
+      oldInput,
+      newInput,
+      submitBtn,
+    );
+    const pwNoteEl = passwordNoteText
+      ? el("p", {
+          class: `note${passwordNoteKind ? ` ${passwordNoteKind}` : ""}`,
+          role: "status",
+          text: passwordNoteText,
+        })
+      : null;
+
+    return el(
+      "section",
+      { class: "settings-card" },
+      el("h2", { class: "section-title", text: t("settingsPasswordTitle") }),
+      el("p", { class: "settings-hint", text: t("authPasswordHint") }),
+      form,
+      pwNoteEl,
+    );
+  }
+
+  function renderDevicesCard() {
+    if (!api || typeof api.getDevices !== "function") return null;
+    let body;
+    if (devicesLoading && !devices.length) {
+      body = el("p", { class: "loading-state", text: t("stateLoading") });
+    } else if (!devices.length) {
+      body = el("p", { class: "empty-state", text: t("settingsDevicesEmpty") });
+    } else {
+      body = el(
+        "div",
+        { class: "key-table-wrap" },
+        el(
+          "table",
+          { class: "key-table" },
+          el(
+            "thead",
+            null,
+            el(
+              "tr",
+              null,
+              el("th", { scope: "col", text: t("authDevice") }),
+              el("th", { scope: "col", text: t("settingsSubsonicKeyColLastUsed") }),
+            ),
+          ),
+          el(
+            "tbody",
+            null,
+            ...devices.map((dev) =>
+              el(
+                "tr",
+                { dataset: { deviceRow: dev.id } },
+                el("td", null, String(dev.device_name || "")),
+                el("td", { class: "key-date" }, String(dev.last_used_date || "—")),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return el(
+      "section",
+      { class: "settings-card" },
+      el("h2", { class: "section-title", text: t("settingsDevicesTitle") }),
+      el("p", { class: "settings-hint", text: t("settingsDevicesHint") }),
+      body,
+    );
+  }
+
   function renderAccountCard() {
     const user = api && typeof api.getUser === "function" ? api.getUser() : null;
     const username = user && user.username ? String(user.username) : "";
@@ -409,14 +600,23 @@ export function mountSettingsView(root, ctx = {}) {
       "click",
       once(logoutBtn, async () => {
         try {
+          setAccountNote("");
           await doLogout();
         } catch (err) {
           if (disposed) return;
-          setNote(errorText(err), "error");
+          setAccountNote(errorText(err), "error");
           render();
         }
       }),
     );
+
+    const accountNoteEl = accountNoteText
+      ? el("p", {
+          class: `note${accountNoteKind ? ` ${accountNoteKind}` : ""}`,
+          role: "status",
+          text: accountNoteText,
+        })
+      : null;
 
     return el(
       "section",
@@ -430,6 +630,7 @@ export function mountSettingsView(root, ctx = {}) {
           : el("span", { class: "settings-user-label", text: t("settingsAccount") }),
         logoutBtn,
       ),
+      accountNoteEl,
     );
   }
 
@@ -443,6 +644,8 @@ export function mountSettingsView(root, ctx = {}) {
         { class: "settings-sections" },
         renderLanguageCard(),
         renderKeysCard(),
+        renderPasswordCard(),
+        renderDevicesCard(),
         renderDiagnosticsCard(),
         renderAccountCard(),
       ),

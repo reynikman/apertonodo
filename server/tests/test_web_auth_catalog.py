@@ -331,7 +331,7 @@ test("catalog.js mountSearchView debounce, suggestions, unavailable tracks, and 
           ],
         };
       },
-      favoritesContains: async () => ({ favorites: [] }),
+      favoritesContains: async () => ({ track_ids: [] }),
       addFavorite: async (id) => { favs.push(["add", id]); },
       removeFavorite: async (id) => { favs.push(["rm", id]); },
     },

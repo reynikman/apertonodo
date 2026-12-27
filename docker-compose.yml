@@ -42,10 +42,15 @@ services:
       LASTFM_API_KEY: ${LASTFM_API_KEY:-}
       LASTFM_API_SECRET: ${LASTFM_API_SECRET:-}
       LASTFM_PROXY: ${LASTFM_PROXY:-}
+      CATALOG_TIMEOUT_S: ${CATALOG_TIMEOUT_S:-}
+      CATALOG_COOLDOWN_S: ${CATALOG_COOLDOWN_S:-}
+      PLAYBACK_BUDGET_S: ${PLAYBACK_BUDGET_S:-}
       LYRICS_URL: http://lyrics:8080
       # Extensions are name=url pairs, comma-separated. See contracts/extension-api.md.
       # Added and removed by scripts/extension.sh, which also lists their compose files in COMPOSE_FILE.
       EXTENSIONS: ${EXTENSIONS:-}
+      BOOK_EXTENSIONS: ${BOOK_EXTENSIONS:-}
+      PODCASTS_LIVE: ${PODCASTS_LIVE:-}
       IMAGE_DIR: /data/images
       VARIANT_DIR: /data/variants
     volumes:

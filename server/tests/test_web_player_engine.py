@@ -167,10 +167,34 @@ test("queue navigation, repeat modes (off/all/one), shuffle, rate, seek, skipBy"
   assert.equal(session.metadata.title, "Track a");
 
   player.setRate(3.0);
-  assert.equal(player.getState().rate, 2.0);
-  assert.equal(audio.playbackRate, 2.0);
+  // Music tracks always stay at 1.0x while mediaRate clamps to [0.5, 2.0] for podcasts/books
+  assert.equal(player.getState().rate, 1.0);
+  assert.equal(player.getState().mediaRate, 2.0);
+  assert.equal(audio.playbackRate, 1.0);
   player.setRate(0.2);
+  assert.equal(player.getState().rate, 1.0);
+  assert.equal(player.getState().mediaRate, 0.5);
+  assert.equal(audio.playbackRate, 1.0);
+
+  // Podcast episode applies mediaRate; switching back to track restores 1.0x
+  const speedEp = {
+    kind: "episode",
+    id: "ep-rate",
+    title: "Ep",
+    subtitle: "Pod",
+    artworkUrl: null,
+    durationMs: 120_000,
+    audioUrl: "https://example.com/ep-rate.mp3",
+  };
+  await player.playQueue([speedEp, track("a"), track("b"), track("c")], 0);
   assert.equal(player.getState().rate, 0.5);
+  assert.equal(audio.playbackRate, 0.5);
+  player.setRate(1.5);
+  assert.equal(player.getState().rate, 1.5);
+  assert.equal(audio.playbackRate, 1.5);
+  await player.playQueue([track("a"), track("b"), track("c")], 0);
+  assert.equal(player.getState().rate, 1.0);
+  assert.equal(audio.playbackRate, 1.0);
 
   player.seek(25);
   assert.equal(audio.currentTime, 25);
@@ -864,6 +888,34 @@ test("W3C-06 dislike blacklist skips by id and canonical key, avoids loops, and 
   await player.playQueue(emptyQ, 0);
   await player.next();
   assert.equal(player.getState().item.id, "e-end");
+
+  // NEW-04: disliking the last track in repeat=off pauses playback instead of continuing
+  player.setDislikedTracks([]);
+  const lastQ = [mkTrack("first-ok", "A", "1"), mkTrack("last-bad", "B", "2")];
+  await player.playQueue(lastQ, 1);
+  assert.equal(player.getState().status, "playing");
+  player.markDisliked(lastQ[1], true);
+  assert.equal(player.getState().status, "paused");
+  // Manual playQueue of a disliked track still plays
+  await player.playQueue(lastQ, 1);
+  assert.equal(player.getState().item.id, "last-bad");
+  assert.equal(player.getState().status, "playing");
+
+  // Volume change unmutes; queue ops (enqueueNext, moveItem, removeAt, clearUpcoming) work
+  player.toggleMute();
+  assert.equal(player.getState().muted, true);
+  player.setVolume(0.6);
+  assert.equal(player.getState().muted, false);
+  await player.playQueue([mkTrack("q1", "A", "1"), mkTrack("q3", "A", "3")], 0);
+  player.enqueueNext(mkTrack("q2", "A", "2"));
+  assert.deepEqual(player.getState().queue.map((t) => t.id), ["q1", "q2", "q3"]);
+  player.moveItem(2, 1);
+  assert.deepEqual(player.getState().queue.map((t) => t.id), ["q1", "q3", "q2"]);
+  player.removeAt(1);
+  assert.deepEqual(player.getState().queue.map((t) => t.id), ["q1", "q2"]);
+  player.clearUpcoming();
+  assert.deepEqual(player.getState().queue.map((t) => t.id), ["q1"]);
+  assert.equal(player.getState().index, 0);
 
   // Shuffle skips disliked tracks matching ONLY by id AND ONLY by canonical key
   player.setDislikedTracks([

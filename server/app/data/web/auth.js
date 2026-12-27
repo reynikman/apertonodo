@@ -3,7 +3,7 @@
  */
 
 import { clear, el, once } from "./dom.js";
-import { t as defaultT } from "./i18n.js";
+import { getLang, setLang, t as defaultT } from "./i18n.js";
 
 const DEFAULT_DEVICE_NAME = "Apertono Web";
 
@@ -20,6 +20,11 @@ function formatAuthError(err, mode, ctx) {
       return translate(ctx, "errorRateLimitedSeconds", { seconds: Math.ceil(retryAfter) });
     }
     return translate(ctx, "errorRateLimited");
+  }
+  if (status === 422) {
+    const code = err && err.code ? String(err.code).toLowerCase() : "";
+    if (code === "weak_password") return translate(ctx, "authWeakPassword");
+    return translate(ctx, "authPasswordHint");
   }
   if (status === 503) return translate(ctx, "errorServiceUnavailable");
   if (status === 401 || status === 403 || status === 404) {
@@ -146,6 +151,38 @@ export function mountAuthView(root, ctx) {
       minLength: isClaim ? 8 : null,
     });
 
+    let pwVisible = false;
+    const togglePwBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn-ghost auth-pw-toggle",
+        dataset: { action: "toggle-password" },
+        "aria-pressed": "false",
+        onClick: () => {
+          pwVisible = !pwVisible;
+          passwordField.input.type = pwVisible ? "text" : "password";
+          passwordField.input.setAttribute("type", pwVisible ? "text" : "password");
+          const lbl = translate(ctx, pwVisible ? "authHidePassword" : "authShowPassword");
+          togglePwBtn.textContent = lbl;
+          togglePwBtn.setAttribute("aria-pressed", String(pwVisible));
+        },
+      },
+      translate(ctx, "authShowPassword"),
+    );
+    const passwordWrap = el(
+      "div",
+      { class: "auth-field" },
+      el(
+        "div",
+        { class: "auth-pw-head" },
+        el("label", { class: "auth-label", for: "auth-password", text: translate(ctx, "authPassword") }),
+        togglePwBtn,
+      ),
+      passwordField.input,
+      isClaim ? el("p", { class: "auth-hint", text: translate(ctx, "authPasswordHint") }) : null,
+    );
+
     const deviceField = buildField({
       id: "auth-device",
       name: "device_name",
@@ -155,6 +192,12 @@ export function mountAuthView(root, ctx) {
       required: false,
       value: DEFAULT_DEVICE_NAME,
     });
+    const deviceDetails = el(
+      "details",
+      { class: "auth-device-details" },
+      el("summary", { class: "auth-device-summary", text: translate(ctx, "authDeviceOptions") }),
+      deviceField.group,
+    );
 
     const submitBtn = el(
       "button",
@@ -210,8 +253,8 @@ export function mountAuthView(root, ctx) {
       },
       usernameField.group,
       codeField ? codeField.group : null,
-      passwordField.group,
-      deviceField.group,
+      passwordWrap,
+      deviceDetails,
       alertEl,
       submitBtn,
     );
@@ -219,14 +262,37 @@ export function mountAuthView(root, ctx) {
     formHost.append(form);
   }
 
+  const headingEl = el("h1", { class: "screen-title", text: translate(ctx, "authSignIn") });
+
   function switchMode(nextMode) {
     if (disposed || mode === nextMode) return;
     mode = nextMode === "claim" ? "claim" : "login";
     formVersion += 1;
     loginTab.setAttribute("aria-selected", String(mode === "login"));
     claimTab.setAttribute("aria-selected", String(mode === "claim"));
+    const isClaimMode = mode === "claim";
+    headingEl.textContent = translate(ctx, isClaimMode ? "authClaimTab" : "authSignIn");
     renderForm();
   }
+
+  const activeLang = getLang();
+  const langBar = el(
+    "div",
+    { class: "auth-lang-bar", role: "group", "aria-label": translate(ctx, "settingsLanguage") },
+    ...["en", "ru"].map((code) =>
+      el(
+        "button",
+        {
+          type: "button",
+          class: activeLang === code ? "chip is-active" : "chip",
+          dataset: { authLang: code },
+          "aria-pressed": String(activeLang === code),
+          onClick: () => setLang(code),
+        },
+        code.toUpperCase(),
+      ),
+    ),
+  );
 
   const card = el(
     "section",
@@ -242,9 +308,10 @@ export function mountAuthView(root, ctx) {
       el(
         "div",
         { class: "auth-brand-text" },
-        el("h1", { class: "screen-title", text: translate(ctx, "authSignIn") }),
+        headingEl,
         el("p", { class: "note auth-subtitle", text: translate(ctx, "authRequired") }),
       ),
+      langBar,
     ),
     el("div", { class: "auth-tabs", role: "tablist" }, loginTab, claimTab),
     formHost,

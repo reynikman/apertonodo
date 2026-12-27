@@ -69,6 +69,9 @@ STATIC_FILES: dict[str, tuple[str, str, dict[str, str]]] = {
     "/sw.js": ("sw.js", "text/javascript; charset=utf-8", SW_HEADERS),
     "/icon.svg": ("icon.svg", "image/svg+xml; charset=utf-8", ICON_HEADERS),
     "/icon-maskable.svg": ("icon-maskable.svg", "image/svg+xml; charset=utf-8", ICON_HEADERS),
+    "/icon-192.png": ("icon-192.png", "image/png", ICON_HEADERS),
+    "/icon-512.png": ("icon-512.png", "image/png", ICON_HEADERS),
+    "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png", ICON_HEADERS),
     "/app.css": ("app.css", "text/css; charset=utf-8", NO_STORE_HEADERS),
     "/catalog.css": ("catalog.css", "text/css; charset=utf-8", NO_STORE_HEADERS),
     "/library.css": ("library.css", "text/css; charset=utf-8", NO_STORE_HEADERS),
@@ -116,10 +119,23 @@ GENRE_IMAGE_FILES: dict[str, tuple[str, str, dict[str, str]]] = {
 }
 
 router = APIRouter(prefix="/app")
+root_router = APIRouter()
 
 
 def _redirect_root() -> Response:
     return RedirectResponse("/app/", status_code=307, headers=NO_STORE_HEADERS)
+
+
+def _robots_txt() -> Response:
+    return Response(
+        "User-agent: *\nDisallow: /\n",
+        media_type="text/plain; charset=utf-8",
+        headers=NO_STORE_HEADERS,
+    )
+
+
+root_router.add_api_route("/", _redirect_root, methods=["GET", "HEAD"], include_in_schema=False)
+root_router.add_api_route("/robots.txt", _robots_txt, methods=["GET", "HEAD"], include_in_schema=False)
 
 
 def _add_static_route(
@@ -181,5 +197,6 @@ class _WebPlayerSecurityHeaders:
 
 
 def install_web_player(app: FastAPI) -> None:
+    app.include_router(root_router)
     app.include_router(router)
     app.add_middleware(_WebPlayerSecurityHeaders)

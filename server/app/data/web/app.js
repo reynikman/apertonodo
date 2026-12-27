@@ -13,9 +13,9 @@ import {
   mountSearchView,
 } from "./catalog.js";
 import { cancelPendingCovers, clear, coverImg, el } from "./dom.js";
-import { getLang, onLangChange, t } from "./i18n.js";
+import { getLang, onLangChange, setLang, t } from "./i18n.js";
 import { createIcon } from "./icons.js";
-import { mountLibraryView } from "./library.js";
+import { mountLibraryView, openAddToPlaylistDialog } from "./library.js";
 import { mountBooksView, mountPodcastsView } from "./media.js";
 import { canonicalTrackKey, createPlayer } from "./player.js";
 import { mountSettingsView } from "./settings.js";
@@ -45,14 +45,93 @@ const SIDEBAR_FILTERS = [
 function isTypingTarget(target) {
   if (!target) return false;
   const tag = String(target.tagName || "").toLowerCase();
-  return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
+  if (tag === "textarea" || tag === "select" || target.isContentEditable) return true;
+  if (tag === "input") {
+    const type = String(target.type || "text").toLowerCase();
+    return type !== "range" && type !== "checkbox" && type !== "radio" && type !== "button" && type !== "submit" && type !== "reset";
+  }
+  return false;
+}
+
+function isInteractiveSpaceTarget(target) {
+  if (!target) return false;
+  const tag = String(target.tagName || "").toLowerCase();
+  if (tag === "button" || tag === "summary" || tag === "select" || tag === "textarea") return true;
+  if (tag === "a" && (typeof target.getAttribute !== "function" || target.getAttribute("href") !== null)) return true;
+  if (tag === "input") {
+    const type = String(target.type || "text").toLowerCase();
+    return type !== "range";
+  }
+  const role = typeof target.getAttribute === "function" ? String(target.getAttribute("role") || "").toLowerCase() : "";
+  if (role === "button" || role === "tab" || role === "link" || role === "checkbox" || role === "radio" || role === "menuitem") {
+    return true;
+  }
+  if (typeof target.closest === "function") {
+    if (target.closest('button, a[href], summary, [role="button"], [role="tab"]')) return true;
+  }
+  return Boolean(target.isContentEditable);
+}
+
+function isArrowProtectedTarget(target) {
+  if (!target) return false;
+  const tag = String(target.tagName || "").toLowerCase();
+  if (tag === "input" && String(target.type || "").toLowerCase() === "range") return true;
+  const role = typeof target.getAttribute === "function" ? String(target.getAttribute("role") || "").toLowerCase() : "";
+  if (role === "tab" || role === "tablist") return true;
+  if (typeof target.closest === "function" && target.closest('[role="tablist"]')) return true;
+  return false;
 }
 
 const CLIENT_REPORT_VERSION = "0.1.1";
 const CLIENT_REPORT_MAX_PER_SESSION = 10;
 const ERROR_REPORTS_STORAGE_KEY = "apertonodo:error_reports";
 const LAYOUT_PREFS_STORAGE_KEY = "apertonodo:layout_prefs";
+const DEVICE_PREFS_STORAGE_KEY = "apertonodo:device_prefs";
 const TOP_SUGGEST_DEBOUNCE_MS = 220;
+
+function readDevicePrefs() {
+  const fallback = { lang: null, volume: 1, muted: false, mediaRate: 1 };
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) {
+      const raw = localStorage.getItem(DEVICE_PREFS_STORAGE_KEY);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return fallback;
+      const lang = parsed.lang === "en" || parsed.lang === "ru" ? parsed.lang : null;
+      const volNum = Number(parsed.volume);
+      const volume = Number.isFinite(volNum) ? Math.max(0, Math.min(1, volNum)) : 1;
+      const muted = Boolean(parsed.muted);
+      const rateNum = Number(parsed.mediaRate);
+      const mediaRate = Number.isFinite(rateNum) ? Math.max(0.5, Math.min(2, rateNum)) : 1;
+      return { lang, volume, muted, mediaRate };
+    }
+  } catch {
+    // Fallback to defaults when storage is malformed or unavailable.
+  }
+  return fallback;
+}
+
+function writeDevicePrefs(prefs) {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) {
+      const safe = {
+        lang: prefs && (prefs.lang === "en" || prefs.lang === "ru") ? prefs.lang : getLang(),
+        volume:
+          prefs && Number.isFinite(Number(prefs.volume))
+            ? Math.max(0, Math.min(1, Number(prefs.volume)))
+            : 1,
+        muted: Boolean(prefs && prefs.muted),
+        mediaRate:
+          prefs && Number.isFinite(Number(prefs.mediaRate))
+            ? Math.max(0.5, Math.min(2, Number(prefs.mediaRate)))
+            : 1,
+      };
+      localStorage.setItem(DEVICE_PREFS_STORAGE_KEY, JSON.stringify(safe));
+    }
+  } catch {
+    // Ignore restricted storage errors.
+  }
+}
 
 function readErrorReportsConsent() {
   try {
@@ -497,22 +576,64 @@ function bootstrap() {
     }, TOP_SUGGEST_DEBOUNCE_MS);
   }
 
+  let topBarRefs = null;
+
   function renderTopBar(activeRoute) {
     if (!topBarEl) return;
     const highlighted = NAV_PARENT[activeRoute] || activeRoute;
+    if (topBarRefs) {
+      topBarRefs.brandLabel.textContent = t("appName");
+      topBarRefs.brandBtn.setAttribute("aria-label", t("navHome"));
+      topBarRefs.brandBtn.setAttribute("title", t("navHome"));
+      topBarRefs.backBtn.setAttribute("aria-label", t("navBack"));
+      topBarRefs.backBtn.setAttribute("title", t("navBack"));
+      topBarRefs.forwardBtn.setAttribute("aria-label", t("navForward"));
+      topBarRefs.forwardBtn.setAttribute("title", t("navForward"));
+      const homeActive = highlighted === "home";
+      topBarRefs.homeBtn.setAttribute("aria-label", t("navHome"));
+      topBarRefs.homeBtn.setAttribute("title", t("navHome"));
+      if (homeActive) topBarRefs.homeBtn.setAttribute("aria-current", "page");
+      else topBarRefs.homeBtn.removeAttribute("aria-current");
+      clear(topBarRefs.homeBtn);
+      topBarRefs.homeBtn.append(createIcon(homeActive ? "homeFilled" : "home", { className: "ui-icon" }));
+      const browseActive = highlighted === "browse";
+      topBarRefs.browseBtn.setAttribute("aria-label", t("navBrowse"));
+      topBarRefs.browseBtn.setAttribute("title", t("navBrowse"));
+      if (browseActive) topBarRefs.browseBtn.setAttribute("aria-current", "page");
+      else topBarRefs.browseBtn.removeAttribute("aria-current");
+      clear(topBarRefs.browseBtn);
+      topBarRefs.browseBtn.append(
+        createIcon(browseActive ? "browseFilled" : "browse", { className: "ui-icon" }),
+      );
+      const settingsActive = highlighted === "settings";
+      topBarRefs.settingsBtn.setAttribute("aria-label", t("navSettings"));
+      topBarRefs.settingsBtn.setAttribute("title", t("navSettings"));
+      if (settingsActive) topBarRefs.settingsBtn.setAttribute("aria-current", "page");
+      else topBarRefs.settingsBtn.removeAttribute("aria-current");
+      if (topSearchInputEl) {
+        topSearchInputEl.setAttribute("placeholder", t("searchPlaceholder"));
+        topSearchInputEl.setAttribute("aria-label", t("searchTitle"));
+      }
+      if (topSuggestEl) {
+        topSuggestEl.setAttribute("aria-label", t("searchSuggestions"));
+      }
+      return;
+    }
     const prevValue = topSearchInputEl ? topSearchInputEl.value : "";
     clear(topBarEl);
 
+    const brandLabel = el("span", { text: t("appName") });
     const brandBtn = el(
       "button",
       {
         type: "button",
         class: "top-brand-btn",
         "aria-label": t("navHome"),
+        title: t("navHome"),
         onClick: () => router && router.navigate("home"),
       },
       el("img", { class: "top-brand-logo", src: "/app/icon.svg", alt: "" }),
-      el("span", { text: t("appName") }),
+      brandLabel,
     );
 
     const backBtn = el(
@@ -579,6 +700,7 @@ function bootstrap() {
           topSuggestSelected = (topSuggestSelected - 1 + topSuggestItems.length) % topSuggestItems.length;
           renderTopSuggestions();
         } else if (ev.key === "Escape") {
+          if (typeof ev.stopPropagation === "function") ev.stopPropagation();
           cancelTopSuggest();
         } else if (ev.key === "Enter") {
           ev.preventDefault();
@@ -650,11 +772,37 @@ function bootstrap() {
       el("div", { class: "top-bar-center" }, homeBtn, searchShell),
       el("div", { class: "top-bar-right" }, settingsBtn),
     );
+    topBarRefs = {
+      brandLabel,
+      brandBtn,
+      backBtn,
+      forwardBtn,
+      homeBtn,
+      browseBtn,
+      settingsBtn,
+    };
   }
+
+  let lastSidebarSig = null;
 
   function renderSidebar(activeRoute) {
     if (!sidebarEl) return;
     const highlighted = NAV_PARENT[activeRoute] || activeRoute;
+    const prevScroll =
+      sidebarEl.querySelector && sidebarEl.querySelector(".sidebar-scroll")
+        ? sidebarEl.querySelector(".sidebar-scroll").scrollTop
+        : 0;
+    const sig = `${getLang()}|${sidebarFilter}|${sidebarPlaylists.map((p) => `${p && p.id}:${p && p.name}:${p && (p.track_count ?? p.tracks ?? "")}`).join(",")}`;
+    if (sig === lastSidebarSig && sidebarEl.querySelector) {
+      const navBtns = sidebarEl.querySelectorAll ? sidebarEl.querySelectorAll("[data-sidebar-route]") : [];
+      for (const btn of navBtns) {
+        const targetRoute = btn.dataset ? btn.dataset.sidebarRoute : "";
+        if (targetRoute && targetRoute === highlighted) btn.setAttribute("aria-current", "page");
+        else btn.removeAttribute("aria-current");
+      }
+      return;
+    }
+    lastSidebarSig = sig;
     clear(sidebarEl);
 
     const header = el(
@@ -713,6 +861,9 @@ function bootstrap() {
           {
             type: "button",
             class: "nav-item",
+            dataset: { sidebarRoute: "library" },
+            "aria-label": t("libraryFavorites"),
+            title: t("libraryFavorites"),
             "aria-current": highlighted === "library" ? "page" : null,
             onClick: () => router && router.navigate("library", { tab: "favorites" }),
           },
@@ -751,6 +902,8 @@ function bootstrap() {
             {
               type: "button",
               class: "nav-item",
+              "aria-label": plName,
+              title: plName,
               onClick: () =>
                 router && router.navigate("library", { tab: "playlists", playlistId: pl.id }),
             },
@@ -784,6 +937,9 @@ function bootstrap() {
           {
             type: "button",
             class: "nav-item",
+            dataset: { sidebarRoute: "podcasts" },
+            "aria-label": t("navPodcasts"),
+            title: t("navPodcasts"),
             "aria-current": highlighted === "podcasts" ? "page" : null,
             onClick: () => router && router.navigate("podcasts"),
           },
@@ -809,6 +965,9 @@ function bootstrap() {
           {
             type: "button",
             class: "nav-item",
+            dataset: { sidebarRoute: "books" },
+            "aria-label": t("navBooks"),
+            title: t("navBooks"),
             "aria-current": highlighted === "books" ? "page" : null,
             onClick: () => router && router.navigate("books"),
           },
@@ -834,6 +993,8 @@ function bootstrap() {
           {
             type: "button",
             class: "nav-item",
+            "aria-label": t("libraryRatings"),
+            title: t("libraryRatings"),
             onClick: () => router && router.navigate("library", { tab: "ratings" }),
           },
           el(
@@ -845,7 +1006,6 @@ function bootstrap() {
             "span",
             { class: "sidebar-entry-text" },
             el("span", { class: "sidebar-entry-title", text: t("libraryRatings") }),
-            el("span", { class: "sidebar-entry-sub", text: t("libraryHistory") }),
           ),
         ),
       );
@@ -855,6 +1015,8 @@ function bootstrap() {
           {
             type: "button",
             class: "nav-item",
+            "aria-label": t("libraryHistory"),
+            title: t("libraryHistory"),
             onClick: () => router && router.navigate("library", { tab: "history" }),
           },
           el(
@@ -872,6 +1034,7 @@ function bootstrap() {
     }
 
     sidebarEl.append(header, pills, scrollList);
+    if (prevScroll > 0) scrollList.scrollTop = prevScroll;
   }
 
   function renderNav(activeRoute) {
@@ -950,8 +1113,43 @@ function bootstrap() {
     },
   });
 
+  const devicePrefs = readDevicePrefs();
+  if (devicePrefs.lang) {
+    setLang(devicePrefs.lang);
+  }
+  let lastSavedDevicePrefs = {
+    lang: getLang(),
+    volume: devicePrefs.volume,
+    muted: devicePrefs.muted,
+    mediaRate: devicePrefs.mediaRate,
+  };
+
   sessionActive = api.isAuthenticated();
-  player = createPlayer(api);
+  player = createPlayer(api, {
+    initialVolume: devicePrefs.volume,
+    initialMuted: devicePrefs.muted,
+    initialMediaRate: devicePrefs.mediaRate,
+  });
+
+  const offDevicePrefsPlayer = player.subscribe("state", (st) => {
+    if (!st) return;
+    const nextVol = typeof st.volume === "number" ? st.volume : lastSavedDevicePrefs.volume;
+    const nextMuted = Boolean(st.muted);
+    const nextRate = typeof st.mediaRate === "number" ? st.mediaRate : lastSavedDevicePrefs.mediaRate;
+    if (
+      nextVol !== lastSavedDevicePrefs.volume ||
+      nextMuted !== lastSavedDevicePrefs.muted ||
+      nextRate !== lastSavedDevicePrefs.mediaRate
+    ) {
+      lastSavedDevicePrefs = {
+        ...lastSavedDevicePrefs,
+        volume: nextVol,
+        muted: nextMuted,
+        mediaRate: nextRate,
+      };
+      writeDevicePrefs(lastSavedDevicePrefs);
+    }
+  });
 
   function performLogout() {
     sessionActive = false;
@@ -1028,6 +1226,26 @@ function bootstrap() {
       syncLayoutPanels();
     },
     refreshSidebar: () => loadSidebarLibrary(),
+    showAlert: (message) => chrome && chrome.showAlert(message),
+    showAlertKey: (key, vars = null) => chrome && chrome.showAlertKey(key, vars),
+    showNotice: (message, opts) => chrome && chrome.showNotice(message, opts),
+    showNoticeKey: (key, vars = null, opts) => chrome && chrome.showNoticeKey(key, vars, opts),
+    openAddToPlaylist: (track) => {
+      if (!track || !track.id) return null;
+      const hostRoot = (typeof document !== "undefined" && document.body) || outletEl;
+      return openAddToPlaylistDialog({
+        root: hostRoot,
+        api,
+        track,
+        onDone: () => {
+          loadSidebarLibrary();
+          if (chrome) chrome.showNoticeKey("stateSaved");
+        },
+        onError: () => {
+          if (chrome) chrome.showAlertKey("errorNetwork");
+        },
+      });
+    },
     navigate: (route, params) => {
       if (!isSessionAuthenticated() && route !== "auth") {
         resetToAuth();
@@ -1107,7 +1325,9 @@ function bootstrap() {
       });
   }
 
-  const offLang = onLangChange(() => {
+  const offLang = onLangChange((nextLang) => {
+    lastSavedDevicePrefs = { ...lastSavedDevicePrefs, lang: nextLang };
+    writeDevicePrefs(lastSavedDevicePrefs);
     const cur = router.current();
     const nextRoute = isSessionAuthenticated() ? cur.route || "home" : "auth";
     renderNav(nextRoute);
@@ -1115,19 +1335,47 @@ function bootstrap() {
     router.navigate(nextRoute, cur.params, { skipHash: nextRoute === "auth" });
   });
 
+  function focusGlobalSearch() {
+    if (
+      topSearchInputEl &&
+      currentViewportWidth() >= 900 &&
+      typeof topSearchInputEl.focus === "function"
+    ) {
+      topSearchInputEl.focus();
+      if (typeof topSearchInputEl.select === "function") topSearchInputEl.select();
+      return;
+    }
+    if (router) router.navigate("search");
+  }
+
   function onKeyDown(ev) {
     if (!isSessionAuthenticated() || !ev) return;
-    if (ev.ctrlKey || ev.metaKey || ev.altKey || isTypingTarget(ev.target)) return;
+    const keyLower = String(ev.key || "").toLowerCase();
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.code === "KeyK" || keyLower === "k")) {
+      ev.preventDefault();
+      focusGlobalSearch();
+      return;
+    }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (isTypingTarget(ev.target)) return;
+    if (ev.key === "/") {
+      ev.preventDefault();
+      focusGlobalSearch();
+      return;
+    }
     if (ev.code === "Space") {
+      if (isInteractiveSpaceTarget(ev.target)) return;
       ev.preventDefault();
       player.togglePlay();
     } else if (ev.code === "ArrowLeft" || ev.key === "ArrowLeft") {
+      if (isArrowProtectedTarget(ev.target)) return;
       ev.preventDefault();
       player.skipBy(-10);
     } else if (ev.code === "ArrowRight" || ev.key === "ArrowRight") {
+      if (isArrowProtectedTarget(ev.target)) return;
       ev.preventDefault();
       player.skipBy(10);
-    } else if (ev.key === "m" || ev.key === "M") {
+    } else if (ev.code === "KeyM" || keyLower === "m") {
       ev.preventDefault();
       player.toggleMute();
     }
@@ -1178,6 +1426,7 @@ function bootstrap() {
       window.removeEventListener("pageshow", onPageShow);
     }
     offLang();
+    offDevicePrefsPlayer();
     if (chrome) chrome.dispose();
     if (router) router.dispose();
     player.dispose();

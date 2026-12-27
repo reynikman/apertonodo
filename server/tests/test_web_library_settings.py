@@ -145,7 +145,7 @@ test("library.js favorites queue play, remove, and add to playlist dialog", asyn
   };
   const player = { playQueue: (items, idx) => played.push({ items, idx }) };
 
-  const view = mountLibraryView(root, { api, player });
+  const view = mountLibraryView(root, { api, player, undoDelayMs: 0 });
   await flush();
 
   assert.equal(findAll(root, (n) => n.dataset?.trackId).length, 2);
@@ -193,7 +193,7 @@ test("library.js playlists CRUD, reorder, and inline delete confirmation", async
     deletePlaylist: async (id) => { calls.push(["delete", id]); return { status: "ok" }; },
   };
 
-  const view = mountLibraryView(root, { api }, { tab: "playlists" });
+  const view = mountLibraryView(root, { api, undoDelayMs: 0 }, { tab: "playlists" });
   await flush();
 
   const createForm = findOne(root, (n) => n.dataset?.form === "create-playlist");
@@ -387,7 +387,7 @@ test("library.js playlist switch isolates stale A mutations from B", async () =>
     removePlaylistTrack: () => dRemove.promise,
   };
 
-  const view = mountLibraryView(root, { api }, { tab: "playlists" });
+  const view = mountLibraryView(root, { api, undoDelayMs: 0 }, { tab: "playlists" });
   await flush();
   await findOne(root, (n) => n.dataset?.openPlaylistId === "pA").dispatch("click");
   await flush();
@@ -442,7 +442,7 @@ test("library.js concurrent playlist reorder serializes moves", async () => {
     },
   };
 
-  const view = mountLibraryView(root, { api }, { tab: "playlists" });
+  const view = mountLibraryView(root, { api, undoDelayMs: 0 }, { tab: "playlists" });
   await flush();
   await findOne(root, (n) => n.dataset?.openPlaylistId === "p1").dispatch("click");
   await flush();
@@ -705,7 +705,7 @@ test("library.js reopen playlist while reorder or remove is pending unlocks and 
     removePlaylistTrack: () => dRemove.promise,
   };
 
-  const view = mountLibraryView(root, { api }, { tab: "playlists" });
+  const view = mountLibraryView(root, { api, undoDelayMs: 0 }, { tab: "playlists" });
   await flush();
   await findOne(root, (n) => n.dataset?.openPlaylistId === "pA").dispatch("click");
   await flush();
@@ -757,7 +757,7 @@ test("library.js delete playlist then return to list removes row when response a
     deletePlaylist: () => dDelete.promise,
   };
 
-  const view = mountLibraryView(root, { api }, { tab: "playlists" });
+  const view = mountLibraryView(root, { api, undoDelayMs: 0 }, { tab: "playlists" });
   await flush();
   await findOne(root, (n) => n.dataset?.openPlaylistId === "pA").dispatch("click");
   await flush();
@@ -852,7 +852,7 @@ test("W3C-06 library.js playlist export M3U8/XSPF triggers blob download", async
         return { blob: { size: 10 }, filename: `road.${fmt === "xspf" ? "xspf" : "m3u8"}` };
       },
     };
-    const view = mountLibraryView(root, { api }, { tab: "playlists" });
+    const view = mountLibraryView(root, { api, undoDelayMs: 0 }, { tab: "playlists" });
     await flush();
     await findOne(root, (n) => n.dataset?.openPlaylistId === "p1").dispatch("click");
     await flush();
@@ -947,7 +947,7 @@ test("W3C-06 library.js favorites filters and ratings modes keep lists consisten
   // Switch to Ratings tab: Rated mode with default min_stars=1
   await findOne(root, (n) => n.dataset?.tab === "ratings").dispatch("click");
   await flush();
-  assert.deepEqual(ratingCalls[0], { disliked: false, sort: "stars_desc", min_stars: 1 });
+  assert.deepEqual(ratingCalls[0], { disliked: false, sort: "stars_desc", min_stars: 1, limit: 50, offset: 0 });
 
   // Disliking a visible track in Rated mode removes it even when min_stars=1
   assert.ok(findOne(root, (n) => n.dataset?.ratedTrackId === "r0"));
@@ -959,7 +959,7 @@ test("W3C-06 library.js favorites filters and ratings modes keep lists consisten
   // Filter min_stars=4 and change sort to title_asc preserving active filters
   await findOne(root, (n) => n.dataset?.filter === "ratings-min-stars").dispatch("change", { target: { value: "4" } });
   await flush();
-  assert.deepEqual(ratingCalls[1], { disliked: false, sort: "stars_desc", min_stars: 4 });
+  assert.deepEqual(ratingCalls[1], { disliked: false, sort: "stars_desc", min_stars: 4, limit: 50, offset: 0 });
 
   // Rating first 5-star track down to 4 stars restores stars_desc order (5-star above 4-star)
   const ratedRowsBefore = () => findAll(root, (n) => Boolean(n.dataset?.ratedTrackId)).map((n) => n.dataset.ratedTrackId);
@@ -970,7 +970,7 @@ test("W3C-06 library.js favorites filters and ratings modes keep lists consisten
 
   await findOne(root, (n) => n.dataset?.filter === "ratings-sort").dispatch("change", { target: { value: "title_asc" } });
   await flush();
-  assert.deepEqual(ratingCalls[2], { disliked: false, sort: "title_asc", min_stars: 4 });
+  assert.deepEqual(ratingCalls[2], { disliked: false, sort: "title_asc", min_stars: 4, limit: 50, offset: 0 });
 
   // Rating r1 to 2 stars removes it when min_stars=4
   await findOne(root, (n) => n.dataset?.rateTrackId === "r1" && n.dataset?.rateStars === "2").dispatch("click");
@@ -980,7 +980,7 @@ test("W3C-06 library.js favorites filters and ratings modes keep lists consisten
   // Switch to Blacklist mode
   await findOne(root, (n) => n.dataset?.action === "ratings-mode-disliked").dispatch("click");
   await flush();
-  assert.deepEqual(ratingCalls[3], { disliked: true, sort: "rated_desc" });
+  assert.deepEqual(ratingCalls[3], { disliked: true, sort: "rated_desc", limit: 50, offset: 0 });
   assert.ok(findOne(root, (n) => n.dataset?.ratedTrackId === "d1"));
 
   // Undislike removes track from Blacklist immediately and notifies callback
@@ -990,6 +990,122 @@ test("W3C-06 library.js favorites filters and ratings modes keep lists consisten
   assert.deepEqual(dislikeEvents.at(-1), ["d1", false]);
 
   view.dispose();
+});
+
+test("library.js opens params.playlistId directly, refreshes sidebar on CRUD, and chunks ratingsOf by 500 with signal", async () => {
+  const { mountLibraryView } = await load("library.js");
+  const { setLang } = await load("i18n.js");
+  setLang("en");
+
+  let sidebarRefreshes = 0;
+  let playlistCalls = [];
+  const root = new FakeNode("DIV");
+  const api = {
+    getPlaylist: async (id) => {
+      playlistCalls.push(id);
+      return { playlist: { id, name: "Roadtrip" }, tracks: [] };
+    },
+    renamePlaylist: async (id, name) => ({ id, name }),
+    deletePlaylist: async () => null,
+  };
+  const view = mountLibraryView(
+    root,
+    { api, refreshSidebar: () => { sidebarRefreshes += 1; } },
+    { tab: "playlists", playlistId: "pl-direct" },
+  );
+  await flush();
+  assert.deepEqual(playlistCalls, ["pl-direct"]);
+  assert.ok(textOf(root).includes("Roadtrip"));
+
+  const renameForm = findOne(root, (n) => n.dataset?.form === "rename-playlist");
+  findOne(renameForm, (n) => n.tagName === "INPUT").value = "Roadtrip 2";
+  await renameForm.dispatch("submit");
+  await flush();
+  assert.equal(sidebarRefreshes, 1);
+  view.dispose();
+
+  // Chunk ratingsOf by 500 with signal
+  const batches = [];
+  const signals = [];
+  const favRoot = new FakeNode("DIV");
+  const manyTracks = Array.from({ length: 505 }, (_, i) => ({
+    id: `t-${i}`,
+    title: `Song ${i}`,
+    artist: "Band",
+    duration_ms: 1000,
+    playable: true,
+  }));
+  const favApi = {
+    getFavorites: async () => ({ tracks: manyTracks }),
+    ratingsOf: async (ids, opts) => {
+      batches.push(ids.length);
+      signals.push(Boolean(opts && opts.signal));
+      return { ratings: {} };
+    },
+  };
+  const favView = mountLibraryView(favRoot, { api: favApi }, { tab: "favorites" });
+  await flush();
+  assert.deepEqual(batches, [500, 5]);
+  assert.deepEqual(signals, [true, true]);
+  favView.dispose();
+});
+
+test("NEW-06 delayed delete Undo restores exact track position including missing tracks without DELETE call", async () => {
+  const { mountLibraryView } = await load("library.js");
+  const { setLang } = await load("i18n.js");
+  setLang("en");
+
+  const deletedCalls = [];
+  const root = new FakeNode("DIV");
+  const api = {
+    getPlaylist: async () => ({
+      playlist: { id: "p-undo", name: "Undo Mix" },
+      tracks: [
+        { id: "t1", title: "First", artist: "A", playable: true },
+        { id: "missing-uuid", title: "Imported Missing", artist: "B", missing: true, playable: false },
+        { id: "t3", title: "Third", artist: "C", playable: true },
+      ],
+    }),
+    removePlaylistTrack: async (pid, tid) => {
+      deletedCalls.push([pid, tid]);
+      return { status: "ok" };
+    },
+  };
+  const view = mountLibraryView(
+    root,
+    { api, undoDelayMs: 50 },
+    { tab: "playlists", playlistId: "p-undo" },
+  );
+  await flush();
+
+  // Remove middle missing track -> hidden immediately, DELETE not called yet
+  findOne(root, (n) => n.dataset?.removePlaylistTrackId === "missing-uuid").dispatch("click");
+  await flush();
+  assert.deepEqual(deletedCalls, []);
+  assert.deepEqual(
+    findAll(root, (n) => Boolean(n.dataset?.playlistTrackId)).map((n) => n.dataset.playlistTrackId),
+    ["t1", "t3"],
+  );
+
+  // Click Undo -> restored at exact index 1, DELETE never fires
+  const undoBtn = findOne(root, (n) => n.dataset?.action === "undo-delete");
+  assert.ok(undoBtn);
+  undoBtn.dispatch("click");
+  await flush();
+  assert.deepEqual(
+    findAll(root, (n) => Boolean(n.dataset?.playlistTrackId)).map((n) => n.dataset.playlistTrackId),
+    ["t1", "missing-uuid", "t3"],
+  );
+  await new Promise((r) => setTimeout(r, 70));
+  assert.deepEqual(deletedCalls, []);
+
+  // Remove again and dispose -> flushes DELETE immediately
+  findOne(root, (n) => n.dataset?.removePlaylistTrackId === "t1").dispatch("click");
+  await flush();
+  assert.deepEqual(deletedCalls, []);
+  view.dispose();
+  await flush();
+  assert.deepEqual(deletedCalls, [["p-undo", "t1"]]);
 });
 """
 

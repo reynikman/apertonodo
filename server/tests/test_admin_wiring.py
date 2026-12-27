@@ -46,6 +46,9 @@ def test_open_paths_are_exactly_these() -> None:
             "/app/sw.js",
             "/app/icon.svg",
             "/app/icon-maskable.svg",
+            "/app/icon-192.png",
+            "/app/icon-512.png",
+            "/app/apple-touch-icon.png",
             "/app/icons.js",
             "/app/genres/alternative-v1.jpg",
             "/app/genres/books-v1.jpg",
@@ -158,10 +161,16 @@ def test_admin_knows_the_key() -> None:
     assert app.state.admin.api_key == KEY
 
 
-@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json", "/admin/x", "/"])
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json", "/admin/x", "/unknown"])
 async def test_made_up_bearer_does_not_open_paths_outside_v1(path: str) -> None:
     # A bearer is checked against the token table only under /v1/ (UserGuard); outside it
     # any "Bearer x" used to pass the outer lock and hand out the whole API schema.
     async with _client() as client:
         resp = await client.get(path, headers={"authorization": "Bearer made-up"})
+    assert resp.status_code == 401
+
+
+async def test_made_up_bearer_does_not_open_post_root() -> None:
+    async with _client() as client:
+        resp = await client.post("/", headers={"authorization": "Bearer made-up"})
     assert resp.status_code == 401

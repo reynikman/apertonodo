@@ -39,10 +39,19 @@ function writePendingLogoutFlag(pending) {
   }
 }
 
+const PLAY_BOOK_PART_RE = /^\/v1\/books\/[^/]+\/play$/;
+
 function isSafeRetryRequest(method, basePath) {
   const upper = String(method).toUpperCase();
   if (upper === "GET" || upper === "HEAD") return true;
-  return upper === "POST" && basePath === "/v1/auth/media-cookie";
+  if (upper !== "POST") return false;
+  return (
+    basePath === "/v1/auth/media-cookie" ||
+    basePath === "/v1/favorites/contains" ||
+    basePath === "/v1/ratings/of" ||
+    basePath === "/v1/playback" ||
+    PLAY_BOOK_PART_RE.test(basePath)
+  );
 }
 
 export class ApiError extends Error {
@@ -145,8 +154,14 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
   let authEpoch = 0;
   let pendingLogoutMem = readPendingLogoutFlag();
   let refreshPromise = null;
+  let mediaCookiePromise = null;
   let pendingLogoutRetryPromise = null;
   const senderId = makeSenderId();
+
+  function currentUserId() {
+    if (!user || user.id === undefined || user.id === null || user.id === "") return null;
+    return String(user.id);
+  }
 
   function hasPendingLogout() {
     return pendingLogoutMem || readPendingLogoutFlag();
@@ -261,10 +276,11 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
   }
 
   async function refreshAccessToken() {
-    if (disposed || hasPendingLogout()) return false;
+    if (disposed || hasPendingLogout()) return { ok: false, reason: "unauthorized" };
     if (refreshPromise) return refreshPromise;
     const startEpoch = authEpoch;
     const prevToken = token;
+    const prevUserId = currentUserId();
     refreshPromise = (async () => {
       try {
         const res = await request("POST", "/v1/auth/web-refresh", undefined, {
@@ -276,23 +292,42 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
           disposed ||
           hasPendingLogout() ||
           authEpoch !== startEpoch ||
-          token !== prevToken ||
-          !res ||
-          !res.token
+          token !== prevToken
         ) {
-          return false;
+          return { ok: false, reason: "stale" };
+        }
+        if (!res || !res.token) {
+          return { ok: false, reason: "unauthorized" };
+        }
+        const nextId =
+          res.user_id !== undefined && res.user_id !== null
+            ? String(res.user_id)
+            : res.user && res.user.id !== undefined && res.user.id !== null
+              ? String(res.user.id)
+              : prevUserId;
+        if (prevUserId !== null && nextId !== null && nextId !== prevUserId) {
+          clearMemorySession();
+          if (onAccountChanged) onAccountChanged(null);
+          return { ok: false, reason: "account_changed" };
         }
         const nextUser = {
-          id: res.user_id !== undefined ? res.user_id : user && user.id !== undefined ? user.id : null,
-          username: res.username || (user && user.username) || "",
+          id: nextId,
+          username: res.username || (res.user && res.user.username) || (user && user.username) || "",
         };
         setSession(res.token, nextUser, { notify: false });
         const refreshedEpoch = authEpoch;
         const refreshedToken = res.token;
-        await ensureMediaCookie(true).catch(() => null);
-        return !disposed && authEpoch === refreshedEpoch && token === refreshedToken;
-      } catch {
-        return false;
+        await ensureMediaCookie(true, { skipRefresh: true }).catch(() => null);
+        const active = !disposed && authEpoch === refreshedEpoch && token === refreshedToken;
+        return active
+          ? { ok: true, userId: currentUserId() }
+          : { ok: false, reason: "stale" };
+      } catch (err) {
+        const status = err && typeof err.status === "number" ? err.status : 0;
+        if (status === 0 || status >= 500) {
+          return { ok: false, reason: "transient", error: err };
+        }
+        return { ok: false, reason: "unauthorized" };
       } finally {
         refreshPromise = null;
       }
@@ -333,6 +368,7 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
     const includeCookies = isCookieRequest(method, basePath);
     const headers = { Accept: "application/json", ...(opts.headers || {}) };
     const sentToken = !opts.skipAuth ? token : null;
+    const sentUserId = !opts.skipAuth ? currentUserId() : null;
     if (sentToken) {
       headers.Authorization = `Bearer ${sentToken}`;
     }
@@ -349,15 +385,42 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
     }
 
     const resp = await fetch(path, init);
-    if (resp.status === 401 && sentToken && token === sentToken && !opts.skipAuth) {
-      if (!opts.skipRefresh && !opts._retried && !hasPendingLogout()) {
+    if (resp.status === 401 && sentToken && !opts.skipAuth) {
+      const sameToken = token === sentToken;
+      const samePrincipal =
+        sentUserId === null || currentUserId() === null || sentUserId === currentUserId();
+      if (!sameToken) {
+        if (
+          token &&
+          samePrincipal &&
+          !opts.skipRefresh &&
+          !opts._retried &&
+          !hasPendingLogout() &&
+          isSafeRetryRequest(method, basePath)
+        ) {
+          return request(method, path, body, { ...opts, _retried: true });
+        }
+      } else if (!opts.skipRefresh && !opts._retried && !hasPendingLogout()) {
         const refreshed = await refreshAccessToken();
-        if (refreshed && token) {
+        const afterUserId = currentUserId();
+        const principalMatches =
+          sentUserId === null || afterUserId === null || sentUserId === afterUserId;
+        if (refreshed && refreshed.ok && token && principalMatches) {
           if (isSafeRetryRequest(method, basePath)) {
             return request(method, path, body, { ...opts, _retried: true });
           }
           // Do not automatically retry mutating requests; leave refreshed session active.
-        } else if (token === sentToken) {
+        } else if (refreshed && refreshed.reason === "transient") {
+          // Temporary 5xx/network failure on web-refresh: preserve in-memory session.
+          if (refreshed.error instanceof ApiError) throw refreshed.error;
+          throw new ApiError("Service temporarily unavailable", {
+            status: 503,
+            code: "service_unavailable",
+          });
+        } else if (
+          (!refreshed || refreshed.reason === "unauthorized") &&
+          token === sentToken
+        ) {
           clearMemorySession();
           if (onUnauthorized) onUnauthorized();
         }
@@ -391,22 +454,32 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
     return payload;
   }
 
-  async function ensureMediaCookie(force = false) {
+  async function ensureMediaCookie(force = false, opts = {}) {
     if (!token) return null;
     const now = Date.now();
     if (!force && mediaCookieExpiresAt > now + MEDIA_COOKIE_SKEW_MS) {
       return { status: "ok", cached: true };
     }
-    const res = await request("POST", "/v1/auth/media-cookie");
-    const ttl = res && Number(res.expires_in) > 0 ? Number(res.expires_in) : 1800;
-    mediaCookieExpiresAt = Date.now() + ttl * 1000;
-    return res;
+    if (mediaCookiePromise && !force) return mediaCookiePromise;
+    const reqOpts = opts && opts.skipRefresh ? { skipRefresh: true } : {};
+    const promise = (async () => {
+      try {
+        const res = await request("POST", "/v1/auth/media-cookie", undefined, reqOpts);
+        const ttl = res && Number(res.expires_in) > 0 ? Number(res.expires_in) : 1800;
+        mediaCookieExpiresAt = Date.now() + ttl * 1000;
+        return res;
+      } finally {
+        if (mediaCookiePromise === promise) mediaCookiePromise = null;
+      }
+    })();
+    mediaCookiePromise = promise;
+    return promise;
   }
 
   async function ensureWebSession() {
     if (!token) return null;
     try {
-      return await request("POST", "/v1/auth/web-session");
+      return await request("POST", "/v1/auth/web-session", undefined, { skipRefresh: true });
     } catch {
       // Best-effort refresh cookie issuance; login still succeeds if unavailable.
       return null;
@@ -430,13 +503,18 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
         return false;
       }
       const nextUser = {
-        id: res.user_id !== undefined ? res.user_id : null,
-        username: res.username || "",
+        id:
+          res.user_id !== undefined && res.user_id !== null
+            ? String(res.user_id)
+            : res.user && res.user.id !== undefined && res.user.id !== null
+              ? String(res.user.id)
+              : null,
+        username: res.username || (res.user && res.user.username) || "",
       };
       setSession(res.token, nextUser, { notify: false });
       const sessionEpoch = authEpoch;
       const sessionToken = res.token;
-      await ensureMediaCookie(true).catch(() => null);
+      await ensureMediaCookie(true, { skipRefresh: true }).catch(() => null);
       return !disposed && authEpoch === sessionEpoch && token === sessionToken;
     } catch {
       return false;
@@ -445,8 +523,20 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
 
   async function finishAuth(res, fallbackUsername) {
     const nextToken = res && res.token ? res.token : null;
-    const nextUser = (res && res.user) || { username: fallbackUsername };
-    const nextId = nextUser && nextUser.id !== undefined ? nextUser.id : null;
+    const rawUser = res && res.user && typeof res.user === "object" ? res.user : null;
+    const rawId =
+      rawUser && rawUser.id !== undefined && rawUser.id !== null
+        ? rawUser.id
+        : res && res.user_id !== undefined && res.user_id !== null
+          ? res.user_id
+          : null;
+    const nextUser = {
+      ...(rawUser || {}),
+      id: rawId !== null ? String(rawId) : null,
+      username:
+        (rawUser && rawUser.username) || (res && res.username) || fallbackUsername || "",
+    };
+    const nextId = nextUser.id;
     if (nextToken) {
       setPendingLogout(false);
     }
@@ -454,10 +544,8 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
     if (token && token === nextToken) {
       await ensureWebSession();
       if (!disposed && token === nextToken) {
-        await ensureMediaCookie(true).catch(() => null);
-      }
-      if (!disposed && token === nextToken) {
         broadcast({ type: "account_changed", userId: nextId });
+        await ensureMediaCookie(true, { skipRefresh: true }).catch(() => null);
       }
     }
     return res;
@@ -565,10 +653,21 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
       credentials: "omit",
     });
     if (resp.status === 401 && sentToken && token === sentToken) {
+      const sentUserId = currentUserId();
       if (!_retried && !hasPendingLogout()) {
         const refreshed = await refreshAccessToken();
-        if (refreshed && token) {
+        const afterUserId = currentUserId();
+        const samePrincipal =
+          sentUserId === null || afterUserId === null || sentUserId === afterUserId;
+        if (refreshed && refreshed.ok && token && samePrincipal) {
           return exportPlaylist(id, format, true);
+        }
+        if (refreshed && refreshed.reason === "transient") {
+          if (refreshed.error instanceof ApiError) throw refreshed.error;
+          throw new ApiError("Service temporarily unavailable", {
+            status: 503,
+            code: "service_unavailable",
+          });
         }
       }
       if (token === sentToken) {
@@ -618,6 +717,11 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
     return request("GET", `/v1/ratings${buildQuery(params)}`, undefined, opts);
   }
 
+  function getHistory(paramsOrOpts, maybeOpts) {
+    const { params, opts } = splitParamsAndOpts(paramsOrOpts, maybeOpts);
+    return request("GET", `/v1/history${buildQuery(params)}`, undefined, opts);
+  }
+
   async function getAllDislikedTracks(opts) {
     const all = [];
     let offset = 0;
@@ -659,6 +763,7 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
       request("GET", `/v1/search${buildQuery({ q, limit })}`, undefined, opts),
     suggest: (q, opts) => request("GET", `/v1/suggest${buildQuery({ q })}`, undefined, opts),
     getGenres: (opts) => request("GET", "/v1/genres", undefined, opts),
+    getLetters: (opts) => request("GET", "/v1/letters", undefined, opts),
     getArtists: (params, opts) =>
       request("GET", `/v1/artists${buildQuery(params)}`, undefined, opts),
     getArtist: (params, opts) =>
@@ -690,8 +795,8 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
     getFavorites,
     addFavorite: (trackId) => request("POST", "/v1/favorites", { track_id: trackId }),
     removeFavorite: (trackId) => request("POST", "/v1/favorites/remove", { track_id: trackId }),
-    favoritesContains: (trackIds) =>
-      request("POST", "/v1/favorites/contains", { track_ids: trackIds }),
+    favoritesContains: (trackIds, opts) =>
+      request("POST", "/v1/favorites/contains", { track_ids: trackIds }, opts),
 
     // Playlists
     getPlaylists: (opts) => request("GET", "/v1/playlists", undefined, opts),
@@ -712,14 +817,16 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
     getAllDislikedTracks,
     setRating: (trackId, stars, disliked = false) =>
       request("POST", "/v1/ratings", { track_id: trackId, stars, disliked }),
-    ratingsOf: (trackIds) => request("POST", "/v1/ratings/of", { track_ids: trackIds }),
+    ratingsOf: (trackIds, opts) =>
+      request("POST", "/v1/ratings/of", { track_ids: trackIds }, opts),
 
     // History
-    getHistory: (opts) => request("GET", "/v1/history", undefined, opts),
-    recordHistory: (trackId, listenedMs = 0) =>
+    getHistory,
+    recordHistory: (trackId, listenedMs = 0, listenId = undefined) =>
       request("POST", "/v1/history", {
         track_id: trackId,
         listened_ms: Math.max(0, Math.round(Number(listenedMs) || 0)),
+        ...(listenId ? { listen_id: String(listenId) } : {}),
       }),
     removeHistory: (trackId, playedAt) =>
       request("POST", "/v1/history/remove", { track_id: trackId, played_at: playedAt }),
@@ -737,15 +844,30 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
       return request("POST", "/v1/history/pause", { paused: true });
     },
 
-    // OpenSubsonic API keys
+    // OpenSubsonic API keys & Account security
     getSubsonicKeys: (opts) => request("GET", "/v1/auth/subsonic-keys", undefined, opts),
     createSubsonicKey: (label) => request("POST", "/v1/auth/subsonic-keys", { label }),
     revokeSubsonicKey: (keyId) => request("POST", `/v1/auth/subsonic-keys/${enc(keyId)}/revoke`),
+    changePassword: (oldPassword, newPassword) =>
+      request("POST", "/v1/auth/password", {
+        old_password: oldPassword,
+        new_password: newPassword,
+      }),
+    getDevices: (opts) => request("GET", "/v1/auth/devices", undefined, opts),
+
+    // Imports (Spotify CSV/ZIP, Apple Music XML, M3U8, XSPF, PLS)
+    createImport: (name, base64Data, opts) =>
+      request("POST", "/v1/imports", { name, data: base64Data }, opts),
+    getImport: (reportId, opts) => request("GET", `/v1/imports/${enc(reportId)}`, undefined, opts),
+    saveImport: (reportId, payload, opts) =>
+      request("POST", `/v1/imports/${enc(reportId)}/save`, payload, opts),
 
     // Podcasts
     getPodcasts: (opts) => request("GET", "/v1/podcasts", undefined, opts),
     searchPodcasts: (q, opts) =>
       request("GET", `/v1/podcasts/search${buildQuery({ q })}`, undefined, opts),
+    previewPodcast: (feedUrl, opts) =>
+      request("GET", `/v1/podcasts/preview${buildQuery({ feed_url: feedUrl })}`, undefined, opts),
     subscribePodcast: (payload) => request("POST", "/v1/podcasts/subscribe", payload),
     unsubscribePodcast: (payload) => request("POST", "/v1/podcasts/unsubscribe", payload),
     getPodcastEpisodes: (feedUrl, opts) =>
@@ -763,7 +885,8 @@ export function createApiClient({ onUnauthorized = null, onAccountChanged = null
     addBookToShelf: (payload) => request("POST", "/v1/books/shelf", payload),
     removeBookFromShelf: (id) => request("POST", `/v1/books/shelf/${enc(id)}/remove`),
     getBook: (id, opts) => request("GET", `/v1/books/${enc(id)}`, undefined, opts),
-    playBookPart: (id, part) => request("POST", `/v1/books/${enc(id)}/play`, { part }),
+    playBookPart: (id, part, opts) =>
+      request("POST", `/v1/books/${enc(id)}/play`, { part }, opts),
     getBookPositions: (opts) => request("GET", "/v1/books/positions", undefined, opts),
     saveBookPositions: (payload) => request("POST", "/v1/books/positions", payload),
 

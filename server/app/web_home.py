@@ -72,6 +72,27 @@ async def web_home(request: Request) -> Any:
             "SELECT count(*) FROM favorites WHERE user_id = $1",
             owner,
         )
+        fav_cover_urls: list[str] = []
+        try:
+            fav_cover_rows = await conn.fetch(
+                """
+                SELECT DISTINCT artwork_url
+                FROM (
+                    SELECT artwork_url, added_at
+                    FROM favorites
+                    WHERE user_id = $1 AND artwork_url IS NOT NULL AND artwork_url <> ''
+                    ORDER BY added_at DESC
+                    LIMIT 16
+                ) sub
+                LIMIT 4
+                """,
+                owner,
+            )
+            fav_cover_urls = [
+                str(r["artwork_url"]) for r in fav_cover_rows if r and r.get("artwork_url")
+            ][:4]
+        except asyncpg.UndefinedTableError:
+            fav_cover_urls = []
 
         pl_rows = await conn.fetch(
             """
@@ -86,12 +107,37 @@ async def web_home(request: Request) -> Any:
             owner,
             PLAYLISTS_PREVIEW_LIMIT,
         )
+        pl_covers_by_id: dict[str, list[str]] = {}
+        pl_ids = [row["id"] for row in pl_rows]
+        if pl_ids:
+            try:
+                pl_cover_rows = await conn.fetch(
+                    """
+                    SELECT playlist_id, artwork_url
+                    FROM playlist_items
+                    WHERE playlist_id = ANY($1::uuid[])
+                      AND NOT missing
+                      AND artwork_url IS NOT NULL
+                      AND artwork_url <> ''
+                    ORDER BY playlist_id, position ASC
+                    """,
+                    pl_ids,
+                )
+                for crow in pl_cover_rows:
+                    pid = str(crow["playlist_id"])
+                    url = str(crow["artwork_url"])
+                    bucket = pl_covers_by_id.setdefault(pid, [])
+                    if url not in bucket and len(bucket) < 4:
+                        bucket.append(url)
+            except asyncpg.UndefinedTableError:
+                pl_covers_by_id = {}
+
         playlists_out = [
             {
                 "id": str(row["id"]),
                 "name": row["name"],
                 "track_count": int(row["tracks"]),
-                "cover_urls": [],
+                "cover_urls": pl_covers_by_id.get(str(row["id"]), []),
             }
             for row in pl_rows
         ]
@@ -149,11 +195,71 @@ async def web_home(request: Request) -> Any:
             "SELECT count(*) FROM podcast_subscriptions WHERE user_id = $1",
             owner,
         )
+        continue_episodes: list[dict[str, Any]] = []
+        try:
+            ep_rows = await conn.fetch(
+                """
+                SELECT p.feed_url, p.guid, p.position_ms,
+                       e.title, e.audio_url, e.duration_ms,
+                       coalesce(e.image, f.image) AS image,
+                       coalesce(f.title, '') AS feed_title
+                FROM podcast_progress p
+                JOIN podcast_episodes e
+                  ON e.feed_url = p.feed_url AND e.guid = p.guid
+                LEFT JOIN podcast_feeds f
+                  ON f.feed_url = p.feed_url
+                WHERE p.user_id = $1 AND NOT p.done AND p.position_ms > 0
+                ORDER BY p.updated_at DESC
+                LIMIT 6
+                """,
+                owner,
+            )
+            continue_episodes = [
+                {
+                    "feed_url": str(r["feed_url"]),
+                    "feed_title": str(r["feed_title"] or ""),
+                    "guid": str(r["guid"]),
+                    "title": str(r["title"] or ""),
+                    "audio_url": str(r["audio_url"] or ""),
+                    "duration_ms": int(r["duration_ms"] or 0),
+                    "position_ms": int(r["position_ms"] or 0),
+                    "image": r["image"],
+                }
+                for r in ep_rows
+            ]
+        except asyncpg.UndefinedTableError:
+            continue_episodes = []
+
         book_count = await _safe_count(
             conn,
             "SELECT count(*) FROM book_shelf WHERE user_id = $1",
             owner,
         )
+        recent_books: list[dict[str, Any]] = []
+        try:
+            book_rows = await conn.fetch(
+                """
+                SELECT b.id, b.title, b.author, b.narrator, b.part_count
+                FROM book_shelf s
+                JOIN books b ON b.id = s.book_id
+                WHERE s.user_id = $1
+                ORDER BY s.added_at DESC, b.id
+                LIMIT 6
+                """,
+                owner,
+            )
+            recent_books = [
+                {
+                    "id": str(r["id"]),
+                    "title": str(r["title"] or ""),
+                    "author": str(r["author"] or ""),
+                    "narrator": str(r["narrator"] or ""),
+                    "parts": int(r["part_count"] or 0),
+                }
+                for r in book_rows
+            ]
+        except asyncpg.UndefinedTableError:
+            recent_books = []
 
         try:
             genres = await get_genres(conn)
@@ -162,12 +268,15 @@ async def web_home(request: Request) -> Any:
 
         return JSONResponse(
             {
-                "favorites": {"count": fav_count, "cover_urls": []},
+                "favorites": {"count": fav_count, "cover_urls": fav_cover_urls},
                 "playlists": playlists_out,
                 "recent_tracks": recent_tracks,
                 "recent_artists": recent_artists,
-                "podcasts": {"subscription_count": podcast_count, "continue_episodes": []},
-                "books": {"shelf_count": book_count, "recent_books": []},
+                "podcasts": {
+                    "subscription_count": podcast_count,
+                    "continue_episodes": continue_episodes,
+                },
+                "books": {"shelf_count": book_count, "recent_books": recent_books},
                 "genres": genres,
             },
             status_code=200,

@@ -9,6 +9,8 @@ The Apertonodo server usually does not run exposed directly, but sits behind a r
 3. **Do not write an access-log for this host.** The query string contains search text and short-lived stream tokens, which must not be recorded anywhere.
 4. **Pass through the DELETE method**. Some proxies do not pass it through (405), and then device revocation over the public endpoint does not work; playlist endpoints intentionally use only GET and POST.
 5. **Disable proxy buffering for `/v1/stream/`.** Audio streams (especially lossless files, often 30–60 MB) should stream directly to the client instead of buffering into temporary proxy files on disk.
+6. **Allow 16 MB request bodies (`client_max_body_size 16m;`).** Playlist import (`POST /v1/imports`) accepts base64-encoded Spotify ZIP, Apple Music XML, M3U8, XSPF, and PLS files up to ~14 MB. Nginx's default `1m` limit rejects larger exports with `413 Request Entity Too Large`.
+7. **Forward `/` and `/robots.txt` without auth.** The server redirects `GET /` (`307`) to `/app/` and serves `GET /robots.txt` (`Disallow: /`) directly.
 
 ## Nginx Example
 
@@ -33,12 +35,21 @@ limit_req  zone=apertonodo_api_per_ip burst=20 nodelay;
 limit_conn apertonodo_api_conn_per_ip 10;
 access_log off;
 proxy_read_timeout 60s;
+client_max_body_size 16m;
+
+location = / {
+    proxy_pass http://127.0.0.1:8088;
+}
+
+location = /robots.txt {
+    proxy_pass http://127.0.0.1:8088;
+}
 
 location ^~ /v1/stream/ {
     proxy_buffering off;
     proxy_request_buffering off;
     access_log off;
-    proxy_pass http://127.0.0.1:8080;
+    proxy_pass http://127.0.0.1:8088;
 }
 ```
 

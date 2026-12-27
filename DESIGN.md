@@ -16,7 +16,7 @@ colors:
   accentSoft: "#E5A93B24"
   textPrimary: "#FFFFFF"
   textSecondary: "#8C93A4"
-  textMuted: "#5D6574"
+  textMuted: "#848C9C"
   error: "#FFB4AB"
   shadow: "#00000099"
   progressTrack: "#1B1F26"

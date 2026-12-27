@@ -33,6 +33,7 @@ const TEXTS = {
     addHint: "No password here: the person gets a sign-in code and makes up the password in the app",
     giveCode: "New sign-in code",
     inviteFor: "Sign-in code for",
+    inviteWebUrl: "Web player address:",
     inviteHow: "In the app: server address, the name, this code, then a password of their own. The code works once, until",
     inviteReset: "Their old password and all their devices are signed out.",
     disable: "Disable",
@@ -81,6 +82,7 @@ const TEXTS = {
     addHint: "Пароль здесь не нужен: человек получит код входа и придумает пароль сам в приложении",
     giveCode: "Новый код входа",
     inviteFor: "Код входа для",
+    inviteWebUrl: "Адрес веб-плеера:",
     inviteHow: "В приложении: адрес сервера, имя, этот код и свой пароль. Код действует один раз, до",
     inviteReset: "Прежний пароль больше не действует, все его устройства вышли.",
     disable: "Выключить",
@@ -247,9 +249,11 @@ async function act(path, body) {
 function showInvite(who, invite, reset) {
   const box = $("invite");
   const until = new Date(invite.expires_at).toLocaleString(lang);
+  const appUrl = window.location.origin + "/app/";
   box.replaceChildren(
     el("p", "", t("inviteFor") + " " + who + ":"),
     el("p", "invite-code", String(invite.code)),
+    el("p", "meta", t("inviteWebUrl") + " " + appUrl),
     el("p", "meta", t("inviteHow") + " " + until + "."),
   );
   if (reset) box.append(el("p", "meta", t("inviteReset")));

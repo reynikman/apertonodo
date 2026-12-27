@@ -78,6 +78,7 @@ const LETTERS = [
   "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
   "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
 ];
+let availableLetters = [...LETTERS];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function translate(ctx, key, vars = null) {
@@ -246,9 +247,12 @@ function buildTrackRow(track, { ctx, index = null, fallbackArtist = "", fallback
       disabled: !playable,
       "aria-label": translate(ctx, playable ? "trackPlay" : "trackUnavailable"),
       title: translate(ctx, playable ? "trackPlay" : "trackUnavailable"),
-      onClick: playAction,
+      onClick: (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        playAction();
+      },
     },
-    "▶",
+    createIcon("play", { className: "ui-icon ui-icon-sm" }),
   );
 
   const enqueueBtn = el(
@@ -259,36 +263,114 @@ function buildTrackRow(track, { ctx, index = null, fallbackArtist = "", fallback
       disabled: !playable,
       "aria-label": translate(ctx, "trackEnqueue"),
       title: translate(ctx, "trackEnqueue"),
-      onClick: () => {
-        if (playable && ctx && ctx.player) ctx.player.enqueue(queueItem);
+      onClick: (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (playable && ctx && ctx.player) {
+          ctx.player.enqueue(queueItem);
+          if (typeof ctx.showNotice === "function") {
+            ctx.showNotice(translate(ctx, "trackAddedToQueue"));
+          }
+        }
       },
     },
-    "+",
+    createIcon("plus", { className: "ui-icon ui-icon-sm" }),
   );
+
+  const playNextBtn =
+    ctx && ctx.player && typeof ctx.player.enqueueNext === "function"
+      ? el(
+          "button",
+          {
+            type: "button",
+            class: "btn-icon btn-ghost track-action-btn track-next-btn",
+            disabled: !playable,
+            "aria-label": translate(ctx, "trackPlayNext"),
+            title: translate(ctx, "trackPlayNext"),
+            onClick: (ev) => {
+              if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+              if (playable) {
+                ctx.player.enqueueNext(queueItem);
+                if (typeof ctx.showNotice === "function") {
+                  ctx.showNotice(translate(ctx, "trackAddedNext"));
+                }
+              }
+            },
+          },
+          createIcon("queue", { className: "ui-icon ui-icon-sm" }),
+        )
+      : null;
+
+  const playlistBtn =
+    ctx && typeof ctx.openAddToPlaylist === "function"
+      ? el(
+          "button",
+          {
+            type: "button",
+            class: "btn-icon btn-ghost track-action-btn track-playlist-btn",
+            "aria-label": translate(ctx, "libraryPlaylistAddTrack"),
+            title: translate(ctx, "libraryPlaylistAddTrack"),
+            onClick: (ev) => {
+              if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+              ctx.openAddToPlaylist({ id: trackId, title: queueItem.title, artist: artistName });
+            },
+          },
+          createIcon("playlist", { className: "ui-icon ui-icon-sm" }),
+        )
+      : null;
+
+  const dislikeBtn =
+    ctx && ctx.api && typeof ctx.api.setRating === "function"
+      ? el(
+          "button",
+          {
+            type: "button",
+            class: "btn-icon btn-ghost track-action-btn track-dislike-btn",
+            "aria-label": translate(ctx, "libraryDislike"),
+            title: translate(ctx, "libraryDislike"),
+            onClick: (ev) => {
+              if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+              Promise.resolve(ctx.api.setRating(trackId, 0, true))
+                .then(() => {
+                  if (typeof ctx.onDislikeChange === "function") {
+                    ctx.onDislikeChange({ id: trackId, title: queueItem.title, artist: artistName }, true);
+                  }
+                  if (typeof ctx.showNoticeKey === "function") ctx.showNoticeKey("stateSaved");
+                })
+                .catch((err) => {
+                  if (typeof ctx.showAlert === "function") ctx.showAlert(formatCatalogError(err, ctx));
+                });
+            },
+          },
+          createIcon("thumbDown", { className: "ui-icon ui-icon-sm" }),
+        )
+      : null;
 
   let favBtn = null;
   if (ctx && ctx.api && typeof ctx.api.addFavorite === "function") {
     const updateFavState = (active) => {
+      const label = translate(ctx, active ? "libraryRemoveFavorite" : "libraryAddFavorite");
       favBtn.setAttribute("aria-pressed", String(active));
-      favBtn.setAttribute(
-        "aria-label",
-        translate(ctx, active ? "libraryRemoveFavorite" : "libraryAddFavorite"),
-      );
-      favBtn.textContent = active ? "★" : "☆";
+      favBtn.setAttribute("aria-label", label);
+      favBtn.setAttribute("title", label);
+      clear(favBtn);
+      favBtn.append(createIcon(active ? "heartFilled" : "heart", { className: "ui-icon ui-icon-sm" }));
     };
+    const initFavLabel = translate(ctx, isFav ? "libraryRemoveFavorite" : "libraryAddFavorite");
     favBtn = el(
       "button",
       {
         type: "button",
         class: "btn-icon btn-ghost track-action-btn track-fav-btn",
         "aria-pressed": String(isFav),
-        "aria-label": translate(ctx, isFav ? "libraryRemoveFavorite" : "libraryAddFavorite"),
+        "aria-label": initFavLabel,
+        title: initFavLabel,
       },
-      isFav ? "★" : "☆",
+      createIcon(isFav ? "heartFilled" : "heart", { className: "ui-icon ui-icon-sm" }),
     );
     favBtn.addEventListener(
       "click",
-      once(favBtn, async () => {
+      once(favBtn, async (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         const currentlyFav = favSet ? favSet.has(trackId) : favBtn.getAttribute("aria-pressed") === "true";
         try {
           if (currentlyFav) {
@@ -301,8 +383,12 @@ function buildTrackRow(track, { ctx, index = null, fallbackArtist = "", fallback
             updateFavState(true);
           }
           if (onFavoriteToggle) onFavoriteToggle(trackId, !currentlyFav);
-        } catch {
-          // Leave visual state unchanged when the request fails.
+        } catch (err) {
+          if (ctx && typeof ctx.showAlert === "function") {
+            ctx.showAlert(formatCatalogError(err, ctx));
+          } else if (ctx && typeof ctx.showAlertKey === "function") {
+            ctx.showAlertKey("errorNetwork");
+          }
         }
       }),
     );
@@ -315,7 +401,10 @@ function buildTrackRow(track, { ctx, index = null, fallbackArtist = "", fallback
           {
             type: "button",
             class: "btn-link track-meta-link",
-            onClick: () => navigateArtist(ctx, { name: artistName }),
+            onClick: (ev) => {
+              if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+              navigateArtist(ctx, { name: artistName });
+            },
           },
           artistName,
         )
@@ -330,7 +419,10 @@ function buildTrackRow(track, { ctx, index = null, fallbackArtist = "", fallback
           {
             type: "button",
             class: "btn-link track-meta-link",
-            onClick: () => navigateAlbum(ctx, albumId),
+            onClick: (ev) => {
+              if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+              navigateAlbum(ctx, albumId);
+            },
           },
           albumTitle || translate(ctx, "albumTitle"),
         )
@@ -340,14 +432,24 @@ function buildTrackRow(track, { ctx, index = null, fallbackArtist = "", fallback
     ? el("span", { class: "track-unavailable-badge", text: translate(ctx, "trackUnavailable") })
     : null;
 
+  const hasExplicitIndex = index !== null && index !== undefined;
+
   return el(
     "div",
     {
       class: playable ? "surface-row track-row" : "surface-row track-row is-unavailable",
       dataset: { trackId, playable: String(playable) },
+      onClick: (ev) => {
+        if (!playable) return;
+        const target = ev && ev.target;
+        if (target && typeof target.closest === "function") {
+          if (target.closest(".track-actions, .track-meta-link, button, a, input, select")) return;
+        }
+        playAction();
+      },
     },
-    index !== null ? el("span", { class: "mono-time track-index", text: String(index) }) : null,
-    showArtistLink || !index
+    hasExplicitIndex ? el("span", { class: "mono-time track-index", text: String(index) }) : null,
+    showArtistLink || !hasExplicitIndex
       ? coverImg(queueItem.artworkUrl, queueItem.title, "cover track-cover")
       : null,
     el(
@@ -359,7 +461,7 @@ function buildTrackRow(track, { ctx, index = null, fallbackArtist = "", fallback
         : null,
     ),
     el("span", { class: "mono-time track-duration", text: fmtTime(durationSec) }),
-    el("div", { class: "track-actions" }, playBtn, enqueueBtn, favBtn),
+    el("div", { class: "track-actions" }, playBtn, playNextBtn, enqueueBtn, playlistBtn, favBtn, dislikeBtn),
   );
 }
 
@@ -410,6 +512,7 @@ function buildAlbumCard(album, ctx) {
 export function mountBrowseView(root, ctx, params = {}) {
   const guard = createGuard();
   const artistsGuard = createGuard();
+  const lettersGuard = createGuard();
   let selectedGenre = String((params && params.genre) || "");
   let selectedLetter = String((params && params.letter) || "");
   let offset = 0;
@@ -527,7 +630,7 @@ export function mountBrowseView(root, ctx, params = {}) {
       translate(ctx, "homeAllLetters"),
     );
     letterRow.append(allChip);
-    for (const letter of LETTERS) {
+    for (const letter of availableLetters) {
       letterRow.append(
         el(
           "button",
@@ -568,6 +671,25 @@ export function mountBrowseView(root, ctx, params = {}) {
       artistGrid.append(buildArtistCard(artist, ctx));
     }
     loadMoreBtn.hidden = total > 0 ? artistsList.length >= total : true;
+  }
+
+  async function fetchLetters() {
+    if (!ctx || !ctx.api || typeof ctx.api.getLetters !== "function") return;
+    const req = lettersGuard.next();
+    try {
+      const data = await ctx.api.getLetters({ signal: req.signal });
+      if (!req.isCurrent()) return;
+      const raw = data && Array.isArray(data.letters) ? data.letters : Array.isArray(data) ? data : [];
+      const extracted = raw
+        .map((entry) => (typeof entry === "string" ? entry : entry && (entry.letter || entry.key || entry.id)))
+        .filter((ch) => typeof ch === "string" && ch.trim().length > 0);
+      if (extracted.length > 0) {
+        availableLetters = extracted;
+        renderLetterChips();
+      }
+    } catch {
+      // Fallback to default Latin alphabet chips when /v1/letters is unavailable.
+    }
   }
 
   async function fetchGenres() {
@@ -648,6 +770,7 @@ export function mountBrowseView(root, ctx, params = {}) {
   renderGenreButtons([]);
   if (ctx && ctx.api) {
     fetchGenres();
+    fetchLetters();
     fetchArtists({ append: false });
   }
 
@@ -655,6 +778,7 @@ export function mountBrowseView(root, ctx, params = {}) {
     dispose: () => {
       guard.dispose();
       artistsGuard.dispose();
+      lettersGuard.dispose();
       clear(root);
     },
   };
@@ -1000,7 +1124,7 @@ export function mountHomeView(root, ctx) {
       translate(ctx, "homeAllLetters"),
     );
     letterRow.append(allChip);
-    for (const letter of LETTERS) {
+    for (const letter of availableLetters) {
       letterRow.append(
         el(
           "button",
@@ -1309,9 +1433,14 @@ export function mountSearchView(root, ctx, params = {}) {
     const ids = tracks.map((t) => String(t.id || "")).filter(Boolean);
     if (ids.length === 0) return;
     try {
-      const res = await ctx.api.favoritesContains(ids);
+      const res = await ctx.api.favoritesContains(ids, { signal: req.signal });
       if (!req.isCurrent()) return;
-      const found = res && Array.isArray(res.favorites) ? res.favorites : [];
+      const found =
+        res && Array.isArray(res.track_ids)
+          ? res.track_ids
+          : res && Array.isArray(res.favorites)
+            ? res.favorites
+            : [];
       favSet = new Set(found.map((id) => String(id)));
     } catch {
       // Non-fatal: favorite state simply starts unmarked.
@@ -1333,6 +1462,22 @@ export function mountSearchView(root, ctx, params = {}) {
 
   async function runSearch(rawQuery) {
     const q = String(rawQuery || "").trim();
+    if (
+      typeof window !== "undefined" &&
+      window.history &&
+      typeof window.history.replaceState === "function" &&
+      window.location &&
+      String(window.location.hash || "").startsWith("#/search")
+    ) {
+      const nextHash = q ? `#/search?q=${encodeURIComponent(q)}` : "#/search";
+      if (window.location.hash !== nextHash) {
+        try {
+          window.history.replaceState(null, "", nextHash);
+        } catch {
+          // Ignore restricted history API errors.
+        }
+      }
+    }
     if (!q || !ctx || !ctx.api) {
       searchGuard.cancel();
       clear(resultsBox);
@@ -1343,6 +1488,21 @@ export function mountSearchView(root, ctx, params = {}) {
     statusEl.textContent = translate(ctx, "stateLoading");
     statusEl.className = "note";
     statusEl.hidden = false;
+    clear(resultsBox);
+    resultsBox.append(
+      el(
+        "div",
+        { class: "quick-grid", "aria-hidden": "true" },
+        el("div", { class: "skeleton-tile" }),
+        el("div", { class: "skeleton-tile" }),
+      ),
+      el(
+        "div",
+        { class: "catalog-grid", "aria-hidden": "true" },
+        el("div", { class: "skeleton-card" }),
+        el("div", { class: "skeleton-card" }),
+      ),
+    );
     try {
       const data = await ctx.api.search(q, SEARCH_LIMIT, { signal: req.signal });
       if (!req.isCurrent()) return;
@@ -1357,6 +1517,18 @@ export function mountSearchView(root, ctx, params = {}) {
       statusEl.textContent = formatCatalogError(err, ctx);
       statusEl.className = "note error";
       statusEl.hidden = false;
+      resultsBox.append(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn-ghost",
+            dataset: { action: "search-retry" },
+            onClick: () => runSearch(q),
+          },
+          translate(ctx, "stateRetry"),
+        ),
+      );
     }
   }
 
@@ -1431,7 +1603,7 @@ export function mountArtistView(root, ctx, params = {}) {
   const statusEl = el("p", { class: "note", text: translate(ctx, "stateLoading") });
   const contentEl = el("div", { class: "artist-view" });
 
-  function renderArtist(data) {
+  function renderArtist(data, req) {
     clear(contentEl);
     const artist = (data && data.artist) || {};
     const artistName = String(artist.name || params.name || params.key || translate(ctx, "artistTitle"));
@@ -1481,19 +1653,26 @@ export function mountArtistView(root, ctx, params = {}) {
     contentEl.append(hero);
 
     if (topTracks.length > 0) {
+      const favSet = new Set();
       const trackList = el("div", { class: "track-list" });
+      const rowFavButtons = new Map();
       topTracks.forEach((track, i) => {
-        trackList.append(
-          buildTrackRow(track, {
-            ctx,
-            index: i + 1,
-            fallbackArtist: artistName,
-            fallbackArtwork: photoUrl,
-            queueItems,
-            playableIndex: indexMap.has(i) ? indexMap.get(i) : -1,
-            showAlbumLink: true,
-          }),
-        );
+        const row = buildTrackRow(track, {
+          ctx,
+          index: i + 1,
+          fallbackArtist: artistName,
+          fallbackArtwork: photoUrl,
+          queueItems,
+          playableIndex: indexMap.has(i) ? indexMap.get(i) : -1,
+          favSet,
+          showAlbumLink: true,
+        });
+        const tid = String(track.id || "");
+        if (tid && typeof row.querySelector === "function") {
+          const btn = row.querySelector(".track-fav-btn");
+          if (btn) rowFavButtons.set(tid, btn);
+        }
+        trackList.append(row);
       });
       contentEl.append(
         el(
@@ -1503,19 +1682,121 @@ export function mountArtistView(root, ctx, params = {}) {
           trackList,
         ),
       );
+      if (ctx && ctx.api && typeof ctx.api.favoritesContains === "function") {
+        const ids = topTracks.map((t) => String(t.id || "")).filter(Boolean);
+        if (ids.length > 0) {
+          const favReq = req;
+          Promise.resolve(ctx.api.favoritesContains(ids, { signal: favReq.signal }))
+            .then((res) => {
+              if (!favReq.isCurrent()) return;
+              const found =
+                res && Array.isArray(res.track_ids)
+                  ? res.track_ids
+                  : res && Array.isArray(res.favorites)
+                    ? res.favorites
+                    : [];
+              for (const rawId of found) {
+                const sid = String(rawId);
+                favSet.add(sid);
+                const btn = rowFavButtons.get(sid);
+                if (btn) {
+                  const label = translate(ctx, "libraryRemoveFavorite");
+                  btn.setAttribute("aria-pressed", "true");
+                  btn.setAttribute("aria-label", label);
+                  btn.setAttribute("title", label);
+                  clear(btn);
+                  btn.append(createIcon("heartFilled", { className: "ui-icon ui-icon-sm" }));
+                }
+              }
+            })
+            .catch(() => {
+              // Non-fatal: favorite indicators remain unmarked.
+            });
+        }
+      }
+    }
+
+    const bioText =
+      typeof artist.bio === "string" && artist.bio.trim()
+        ? artist.bio.trim()
+        : data && typeof data.bio === "string" && data.bio.trim()
+          ? data.bio.trim()
+          : "";
+    const similarList =
+      data && Array.isArray(data.similar)
+        ? data.similar
+        : Array.isArray(artist.similar)
+          ? artist.similar
+          : [];
+
+    if (bioText) {
+      contentEl.append(el("p", { class: "note artist-bio", text: bioText }));
     }
 
     if (albums.length > 0) {
-      const grid = el("div", { class: "catalog-grid album-grid" });
-      for (const album of albums) grid.append(buildAlbumCard(album, ctx));
-      contentEl.append(
-        el(
-          "section",
-          { class: "catalog-section" },
-          el("h2", { class: "section-title", text: translate(ctx, "artistAlbums") }),
-          grid,
-        ),
-      );
+      const buckets = {
+        album: [],
+        single: [],
+        compilation: [],
+      };
+      for (const album of albums) {
+        const kind = String((album && album.kind) || "album").toLowerCase();
+        if (kind === "single" || kind === "ep" || kind === "singles") {
+          buckets.single.push(album);
+        } else if (kind === "compilation" || kind === "live") {
+          buckets.compilation.push(album);
+        } else {
+          buckets.album.push(album);
+        }
+      }
+      const sections = [
+        { list: buckets.album, title: translate(ctx, "artistAlbums") },
+        { list: buckets.single, title: translate(ctx, "artistSingles") },
+        { list: buckets.compilation, title: translate(ctx, "artistCompilations") },
+      ];
+      for (const sec of sections) {
+        if (sec.list.length === 0) continue;
+        const grid = el("div", { class: "catalog-grid album-grid" });
+        for (const album of sec.list) grid.append(buildAlbumCard(album, ctx));
+        contentEl.append(
+          el(
+            "section",
+            { class: "catalog-section" },
+            el("h2", { class: "section-title", text: sec.title }),
+            grid,
+          ),
+        );
+      }
+    }
+
+    if (similarList.length > 0) {
+      const simRow = el("div", { class: "artist-similar-row" });
+      for (const sim of similarList) {
+        const simName = typeof sim === "string" ? sim : String((sim && sim.name) || "");
+        if (!simName) continue;
+        simRow.append(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "chip",
+              onClick: () =>
+                navigateArtist(ctx, typeof sim === "object" && sim ? sim : { name: simName }),
+            },
+            simName,
+          ),
+        );
+      }
+      if (simRow.children.length > 0) {
+        contentEl.append(
+          el(
+            "section",
+            { class: "catalog-section" },
+            el("h2", { class: "section-title", text: translate(ctx, "artistSimilar") }),
+            simRow,
+          ),
+        );
+      }
     }
   }
 
@@ -1532,13 +1813,13 @@ export function mountArtistView(root, ctx, params = {}) {
     else if (params && params.key) {
       const key = String(params.key);
       if (UUID_RE.test(key)) query.id = key;
-      else query.key = key;
+      else query.name = key;
     }
     try {
       const data = await ctx.api.getArtist(query, { signal: req.signal });
       if (!req.isCurrent()) return;
       statusEl.hidden = true;
-      renderArtist(data);
+      renderArtist(data, req);
     } catch (err) {
       if (!req.isCurrent() || isAbortError(err)) return;
       statusEl.textContent = formatCatalogError(err, ctx);
@@ -1552,7 +1833,13 @@ export function mountArtistView(root, ctx, params = {}) {
     {
       type: "button",
       class: "btn-ghost catalog-back-btn",
-      onClick: () => ctx && typeof ctx.navigate === "function" && ctx.navigate("home"),
+      onClick: () => {
+        if (typeof window !== "undefined" && window.history && window.history.length > 1) {
+          window.history.back();
+          return;
+        }
+        if (ctx && typeof ctx.navigate === "function") ctx.navigate("home");
+      },
     },
     `← ${translate(ctx, "stateBack")}`,
   );
@@ -1575,7 +1862,7 @@ export function mountAlbumView(root, ctx, params = {}) {
   const statusEl = el("p", { class: "note", text: translate(ctx, "stateLoading") });
   const contentEl = el("div", { class: "album-view" });
 
-  function renderAlbum(data) {
+  function renderAlbum(data, req) {
     clear(contentEl);
     const album = (data && data.album) || data || {};
     const id = String(album.id || albumId);
@@ -1633,19 +1920,26 @@ export function mountAlbumView(root, ctx, params = {}) {
 
     contentEl.append(header);
 
+    const favSet = new Set();
+    const rowFavButtons = new Map();
     const trackList = el("div", { class: "track-list" });
     tracks.forEach((track, i) => {
       const num = track.position !== undefined && track.position !== null ? track.position : i + 1;
-      trackList.append(
-        buildTrackRow(track, {
-          ctx,
-          index: num,
-          fallbackArtist: artistName,
-          fallbackArtwork: coverUrl,
-          queueItems,
-          playableIndex: indexMap.has(i) ? indexMap.get(i) : -1,
-        }),
-      );
+      const row = buildTrackRow(track, {
+        ctx,
+        index: num,
+        fallbackArtist: artistName,
+        fallbackArtwork: coverUrl,
+        queueItems,
+        playableIndex: indexMap.has(i) ? indexMap.get(i) : -1,
+        favSet,
+      });
+      const tid = String(track.id || "");
+      if (tid && typeof row.querySelector === "function") {
+        const btn = row.querySelector(".track-fav-btn");
+        if (btn) rowFavButtons.set(tid, btn);
+      }
+      trackList.append(row);
     });
 
     contentEl.append(
@@ -1656,6 +1950,38 @@ export function mountAlbumView(root, ctx, params = {}) {
         trackList,
       ),
     );
+
+    if (ctx && ctx.api && typeof ctx.api.favoritesContains === "function") {
+      const ids = tracks.map((t) => String(t.id || "")).filter(Boolean);
+      if (ids.length > 0) {
+        Promise.resolve(ctx.api.favoritesContains(ids, { signal: req.signal }))
+          .then((res) => {
+            if (!req.isCurrent()) return;
+            const found =
+              res && Array.isArray(res.track_ids)
+                ? res.track_ids
+                : res && Array.isArray(res.favorites)
+                  ? res.favorites
+                  : [];
+            for (const rawId of found) {
+              const sid = String(rawId);
+              favSet.add(sid);
+              const btn = rowFavButtons.get(sid);
+              if (btn) {
+                const label = translate(ctx, "libraryRemoveFavorite");
+                btn.setAttribute("aria-pressed", "true");
+                btn.setAttribute("aria-label", label);
+                btn.setAttribute("title", label);
+                clear(btn);
+                btn.append(createIcon("heartFilled", { className: "ui-icon ui-icon-sm" }));
+              }
+            }
+          })
+          .catch(() => {
+            // Non-fatal: favorite indicators remain unmarked.
+          });
+      }
+    }
   }
 
   async function load() {
@@ -1669,7 +1995,7 @@ export function mountAlbumView(root, ctx, params = {}) {
       const data = await ctx.api.getAlbum(albumId, { signal: req.signal });
       if (!req.isCurrent()) return;
       statusEl.hidden = true;
-      renderAlbum(data);
+      renderAlbum(data, req);
     } catch (err) {
       if (!req.isCurrent() || isAbortError(err)) return;
       statusEl.textContent = formatCatalogError(err, ctx);
@@ -1683,7 +2009,13 @@ export function mountAlbumView(root, ctx, params = {}) {
     {
       type: "button",
       class: "btn-ghost catalog-back-btn",
-      onClick: () => ctx && typeof ctx.navigate === "function" && ctx.navigate("home"),
+      onClick: () => {
+        if (typeof window !== "undefined" && window.history && window.history.length > 1) {
+          window.history.back();
+          return;
+        }
+        if (ctx && typeof ctx.navigate === "function") ctx.navigate("home");
+      },
     },
     `← ${translate(ctx, "stateBack")}`,
   );

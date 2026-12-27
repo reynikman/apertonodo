@@ -4,9 +4,14 @@
 
 import { clear, coverImg, el, fmtTime, once } from "./dom.js";
 import { t } from "./i18n.js";
+import { createIcon } from "./icons.js";
 
 const TABS = ["favorites", "playlists", "ratings", "history"];
 const DEFAULT_PAUSE_HOURS = 3;
+const RATINGS_OF_BATCH_SIZE = 500;
+const PAGE_LIMIT = 50;
+const DEFAULT_UNDO_DELAY_MS = 5000;
+let dialogIdSeq = 0;
 
 function toQueueItem(track) {
   return {
@@ -37,6 +42,8 @@ function errorText(err) {
   if (status === 401) return t("errorUnauthorized");
   if (status === 403) return t("errorForbidden");
   if (status === 404) return t("errorNotFound");
+  if (status === 409) return t("errorConflict");
+  if (status === 422) return t("errorValidation");
   if (status === 429) {
     return err.retryAfter
       ? t("errorRateLimitedSeconds", { seconds: err.retryAfter })
@@ -129,15 +136,72 @@ export function renderRatingControls({ track, stars = 0, disliked = false, onRat
 
 export function openAddToPlaylistDialog({ root, api, track, onDone = null, onError = null }) {
   let closed = false;
-  const backdrop = el("div", { class: "library-dialog-backdrop", role: "dialog", "aria-modal": "true" });
+  let submitting = false;
+  const titleId = `library-dialog-title-${++dialogIdSeq}`;
+  const prevFocus =
+    typeof document !== "undefined" && document.activeElement ? document.activeElement : null;
+
+  function getFocusable(container) {
+    if (!container || typeof container.querySelectorAll !== "function") return [];
+    const nodes = container.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    return Array.from(nodes || []);
+  }
+
+  function onKeyDown(ev) {
+    if (closed || !ev) return;
+    if (ev.key === "Escape") {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      close();
+      return;
+    }
+    if (ev.key === "Tab") {
+      const focusables = getFocusable(dialog);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      if (ev.shiftKey) {
+        if (active === first || !focusables.includes(active)) {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          if (typeof last.focus === "function") last.focus();
+        }
+      } else if (active === last || !focusables.includes(active)) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (typeof first.focus === "function") first.focus();
+      }
+    }
+  }
+
+  const backdrop = el("div", {
+    class: "library-dialog-backdrop",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-labelledby": titleId,
+    onClick: (ev) => {
+      if (ev && ev.target === backdrop) close();
+    },
+  });
 
   function close() {
     if (closed) return;
     closed = true;
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("keydown", onKeyDown, true);
+    }
     if (typeof backdrop.remove === "function") {
       backdrop.remove();
     } else if (root && Array.isArray(root.children)) {
       root.children = root.children.filter((c) => c !== backdrop);
+    }
+    if (prevFocus && typeof prevFocus.focus === "function") {
+      if (prevFocus.isConnected !== false) {
+        prevFocus.focus();
+      } else if (root && typeof root.focus === "function") {
+        root.focus();
+      }
     }
   }
 
@@ -149,7 +213,7 @@ export function openAddToPlaylistDialog({ root, api, track, onDone = null, onErr
     el(
       "div",
       { class: "library-dialog-header" },
-      el("h2", { class: "section-title", text: t("libraryPlaylistAddTrack") }),
+      el("h2", { id: titleId, class: "section-title", text: t("libraryPlaylistAddTrack") }),
       closeBtn,
     ),
     el("div", { class: "track-artist", text: String(track.title || "") }),
@@ -157,6 +221,11 @@ export function openAddToPlaylistDialog({ root, api, track, onDone = null, onErr
   );
   backdrop.append(dialog);
   root.append(backdrop);
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", onKeyDown, true);
+  }
+  if (typeof closeBtn.focus === "function") closeBtn.focus();
 
   (async () => {
     try {
@@ -168,31 +237,40 @@ export function openAddToPlaylistDialog({ root, api, track, onDone = null, onErr
         listWrap.append(el("p", { class: "empty-state", text: t("libraryPlaylistsEmpty") }));
         return;
       }
+      const pickButtons = [];
       for (const pl of items) {
         const pickBtn = el(
           "button",
           {
             type: "button",
-            class: "playlist-picker-item",
+            class: "btn playlist-picker-item",
             dataset: { pickPlaylistId: pl.id },
           },
           el("span", null, String(pl.name || "")),
           el("span", { class: "playlist-count", text: t("libraryPlaylistTracksCount", { count: playlistTrackCount(pl) }) }),
         );
-        pickBtn.addEventListener(
-          "click",
-          once(pickBtn, async () => {
-            try {
-              await api.addPlaylistTrack(pl.id, track.id);
-              close();
-              if (onDone) onDone(pl);
-            } catch (err) {
-              close();
-              if (onError) onError(err);
+        pickButtons.push(pickBtn);
+        pickBtn.addEventListener("click", async () => {
+          if (closed || submitting) return;
+          submitting = true;
+          for (const btn of pickButtons) btn.disabled = true;
+          try {
+            await api.addPlaylistTrack(pl.id, track.id);
+            close();
+            if (onDone) onDone(pl);
+          } catch (err) {
+            submitting = false;
+            if (!closed) {
+              for (const btn of pickButtons) btn.disabled = false;
             }
-          }),
-        );
+            close();
+            if (onError) onError(err);
+          }
+        });
         listWrap.append(pickBtn);
+      }
+      if (pickButtons.length > 0 && typeof pickButtons[0].focus === "function") {
+        pickButtons[0].focus();
       }
     } catch (err) {
       if (closed) return;
@@ -209,8 +287,19 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
   const api = ctx && ctx.api ? ctx.api : null;
   const player = ctx && ctx.player ? ctx.player : null;
   const onDislikeChange = ctx && typeof ctx.onDislikeChange === "function" ? ctx.onDislikeChange : null;
-  let activeTab = TABS.includes(params && params.tab) ? params.tab : "favorites";
+  const initialPlaylistId = params && params.playlistId ? String(params.playlistId) : "";
+  let activeTab = initialPlaylistId
+    ? "playlists"
+    : TABS.includes(params && params.tab)
+      ? params.tab
+      : "favorites";
   let disposed = false;
+
+  function notifySidebarChanged() {
+    if (ctx && typeof ctx.refreshSidebar === "function") {
+      ctx.refreshSidebar();
+    }
+  }
   let controller = null;
   let openDialog = null;
 
@@ -222,12 +311,20 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
   let favSort = "added_desc";
   let favExcludeDisliked = false;
   let favMinStars = null;
+  let favFilterQuery = "";
   let playlists = [];
   let activePlaylist = null;
+  let playlistFilterQuery = "";
   let playlistSeq = 0;
+  let importReport = null;
+  let importBusy = false;
+  let importNote = "";
+  let importNoteKind = "";
+  const importSavedKeys = new Map();
   const mutatingPlaylistIds = new Set();
   let confirmDeletePlaylist = false;
   let ratings = [];
+  let ratingsHasMore = false;
   let ratingsDisliked = false;
   let ratingsMinStars = 1;
   let ratingsSort = "stars_desc";
@@ -235,9 +332,94 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
   const ratingSeqByTrackId = new Map();
   const ratingAppliedSeqByTrackId = new Map();
   let historyItems = [];
+  let historyHasMore = false;
   let historyPause = { paused: false, until: null };
   let pauseTimer = null;
   let confirmClearHistory = false;
+  const undoDelayMs =
+    ctx && typeof ctx.undoDelayMs === "number" ? ctx.undoDelayMs : DEFAULT_UNDO_DELAY_MS;
+  let pendingDelete = null;
+
+  function flushPendingDelete() {
+    if (!pendingDelete) return;
+    const pd = pendingDelete;
+    pendingDelete = null;
+    if (pd.timerId !== null) clearTimeout(pd.timerId);
+    pd.commit();
+  }
+
+  function undoPendingDelete() {
+    if (!pendingDelete) return;
+    const pd = pendingDelete;
+    pendingDelete = null;
+    if (pd.timerId !== null) clearTimeout(pd.timerId);
+    if (pd.kind === "favorite") {
+      const pos = Math.max(0, Math.min(pd.origIndex, favorites.length));
+      if (!favorites.some((row) => row.id === pd.track.id)) {
+        favorites.splice(pos, 0, pd.track);
+      }
+    } else if (pd.kind === "playlistTrack" && activePlaylist && activePlaylist.id === pd.plId) {
+      const pos = Math.max(0, Math.min(pd.origIndex, activePlaylist.tracks.length));
+      if (!activePlaylist.tracks.some((row) => row.id === pd.track.id)) {
+        activePlaylist.tracks.splice(pos, 0, pd.track);
+      }
+    }
+    setNote("");
+    render();
+  }
+
+  function scheduleTrackDelete({ kind, plId = null, track, origIndex, commit }) {
+    flushPendingDelete();
+    if (kind === "favorite") {
+      favorites = favorites.filter((row) => row.id !== track.id);
+    } else if (kind === "playlistTrack" && activePlaylist && activePlaylist.id === plId) {
+      activePlaylist.tracks = activePlaylist.tracks.filter((row) => row.id !== track.id);
+    }
+    if (undoDelayMs <= 0) {
+      commit();
+      return;
+    }
+    const label = t("libraryRemovedPending", { title: String(track.title || "") });
+    const pd = {
+      kind,
+      plId,
+      track,
+      origIndex,
+      label,
+      commit,
+      timerId: null,
+    };
+    pd.timerId = setTimeout(() => {
+      if (pendingDelete === pd) {
+        flushPendingDelete();
+      }
+    }, undoDelayMs);
+    pendingDelete = pd;
+    if (ctx && typeof ctx.showNotice === "function") {
+      ctx.showNotice(label, {
+        actionLabel: t("libraryUndo"),
+        onAction: undoPendingDelete,
+        durationMs: undoDelayMs,
+      });
+    }
+    render();
+  }
+
+  function onPageHideFlush() {
+    flushPendingDelete();
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", onPageHideFlush);
+  }
+
+  function matchesFilter(track, query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return true;
+    const title = String((track && track.title) || "").toLowerCase();
+    const artist = String((track && track.artist) || "").toLowerCase();
+    return title.includes(q) || artist.includes(q);
+  }
 
   const MAX_TIMEOUT_MS = 2147483647;
 
@@ -454,6 +636,7 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
       track,
       onDone: () => {
         if (disposed) return;
+        notifySidebarChanged();
         setNote(t("stateSaved"), "ok");
         render();
       },
@@ -490,18 +673,21 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
         if (favorites.length && typeof api.ratingsOf === "function") {
           try {
             const ids = favorites.map((tr) => tr.id).filter(Boolean);
-            const rRes = await api.ratingsOf(ids);
-            if (disposed || activeTab !== "favorites") return;
-            const map = rRes && rRes.ratings && typeof rRes.ratings === "object" ? rRes.ratings : {};
-            for (const id of ids) {
-              const sid = String(id);
-              if (ratingSeqByTrackId.has(sid)) continue;
-              const entry = map[sid];
-              if (entry) {
-                ratingsByTrackId.set(sid, {
-                  stars: Number(entry.stars) || 0,
-                  disliked: Boolean(entry.disliked),
-                });
+            for (let i = 0; i < ids.length; i += RATINGS_OF_BATCH_SIZE) {
+              const chunk = ids.slice(i, i + RATINGS_OF_BATCH_SIZE);
+              const rRes = await api.ratingsOf(chunk, { signal });
+              if (disposed || activeTab !== "favorites") return;
+              const map = rRes && rRes.ratings && typeof rRes.ratings === "object" ? rRes.ratings : {};
+              for (const id of chunk) {
+                const sid = String(id);
+                if (ratingSeqByTrackId.has(sid)) continue;
+                const entry = map[sid];
+                if (entry) {
+                  ratingsByTrackId.set(sid, {
+                    stars: Number(entry.stars) || 0,
+                    disliked: Boolean(entry.disliked),
+                  });
+                }
               }
             }
           } catch {
@@ -518,6 +704,8 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
         const rParams = {
           disliked: ratingsDisliked,
           sort: ratingsSort,
+          limit: PAGE_LIMIT,
+          offset: 0,
         };
         if (!ratingsDisliked) {
           rParams.min_stars = ratingsMinStars;
@@ -525,6 +713,10 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
         const res = await api.getRatings(rParams, { signal });
         if (disposed || activeTab !== "ratings") return;
         ratings = extractTracks(res);
+        const total = res && res.total !== undefined ? Number(res.total) : NaN;
+        ratingsHasMore = Number.isFinite(total)
+          ? ratings.length < total
+          : ratings.length >= PAGE_LIMIT;
         for (const row of ratings) {
           const sid = String(row.id);
           if (ratingSeqByTrackId.has(sid)) continue;
@@ -535,13 +727,17 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
         }
       } else if (tab === "history") {
         const [histRes, pauseRes] = await Promise.all([
-          api.getHistory({ signal }),
+          api.getHistory({ limit: PAGE_LIMIT, offset: 0 }, { signal }),
           typeof api.getHistoryPause === "function"
             ? api.getHistoryPause({ signal })
             : Promise.resolve({ paused: false, until: null }),
         ]);
         if (disposed || activeTab !== "history") return;
         historyItems = extractTracks(histRes);
+        const total = histRes && histRes.total !== undefined ? Number(histRes.total) : NaN;
+        historyHasMore = Number.isFinite(total)
+          ? historyItems.length < total
+          : historyItems.length >= PAGE_LIMIT;
         setHistoryPauseState(pauseRes);
       }
       loading = false;
@@ -609,6 +805,186 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
     }
   }
 
+  function renderMediaShortcuts() {
+    if (!ctx || typeof ctx.navigate !== "function") return null;
+    return el(
+      "div",
+      { class: "library-media-shortcuts" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn-ghost",
+          dataset: { shortcut: "podcasts" },
+          onClick: () => ctx.navigate("podcasts"),
+        },
+        createIcon("podcasts", { className: "ui-icon ui-icon-sm" }),
+        t("navPodcasts"),
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn-ghost",
+          dataset: { shortcut: "books" },
+          onClick: () => ctx.navigate("books"),
+        },
+        createIcon("books", { className: "ui-icon ui-icon-sm" }),
+        t("navBooks"),
+      ),
+    );
+  }
+
+  function renderImportCard() {
+    if (!api || typeof api.createImport !== "function") return null;
+    const fileInput = el("input", {
+      type: "file",
+      accept: ".csv,.zip,.xml,.m3u,.m3u8,.xspf,.pls,.txt",
+      class: "library-import-input",
+      dataset: { action: "import-file" },
+      "aria-label": t("libraryImportChoose"),
+      onChange: async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        if (file.size > 10 * 1024 * 1024) {
+          importNote = t("libraryImportTooLarge");
+          importNoteKind = "error";
+          render();
+          return;
+        }
+        importBusy = true;
+        importReport = null;
+        importSavedKeys.clear();
+        importNote = "";
+        importNoteKind = "";
+        render();
+        try {
+          const buf = await file.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = "";
+          const step = 0x8000;
+          for (let i = 0; i < bytes.length; i += step) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + step));
+          }
+          const b64 = typeof btoa === "function" ? btoa(binary) : "";
+          const res = await api.createImport(file.name, b64);
+          if (disposed) return;
+          importReport = res && res.id && Array.isArray(res.lists) ? res : null;
+          importBusy = false;
+          render();
+        } catch (err) {
+          if (disposed) return;
+          importBusy = false;
+          const st = err && typeof err.status === "number" ? err.status : 0;
+          importNote = st === 413 ? t("libraryImportTooLarge") : errorText(err);
+          importNoteKind = "error";
+          render();
+        }
+      },
+    });
+
+    const reportNodes = [];
+    if (importReport && Array.isArray(importReport.lists)) {
+      for (const entry of importReport.lists) {
+        const idx = Number(entry.index);
+        const mkSaveBtn = (target, labelText) => {
+          const saveKey = `${idx}:${target}`;
+          const savedResult = importSavedKeys.get(saveKey);
+          const btn = el(
+            "button",
+            {
+              type: "button",
+              class: target === "playlist" ? "btn-primary" : "btn-ghost",
+              disabled: Boolean(savedResult),
+              dataset: { importSave: saveKey },
+            },
+            savedResult
+              ? t("libraryImportSaved", {
+                  added: savedResult.added || 0,
+                  missing: savedResult.missing || 0,
+                })
+              : labelText,
+          );
+          btn.addEventListener(
+            "click",
+            once(btn, async () => {
+              if (!api || typeof api.saveImport !== "function") return;
+              try {
+                const ans = await api.saveImport(importReport.id, {
+                  list: idx,
+                  target,
+                  choices: {},
+                });
+                if (disposed) return;
+                importSavedKeys.set(saveKey, ans || { added: 0, missing: 0 });
+                importNote = t("libraryImportSaved", {
+                  added: (ans && ans.added) || 0,
+                  missing: (ans && ans.missing) || 0,
+                });
+                importNoteKind = "ok";
+                notifySidebarChanged();
+                if (target === "playlist" && typeof api.getPlaylists === "function") {
+                  const plRes = await api.getPlaylists().catch(() => null);
+                  if (!disposed && plRes) playlists = extractPlaylists(plRes);
+                }
+                render();
+              } catch (err) {
+                if (disposed) return;
+                importNote = errorText(err);
+                importNoteKind = "error";
+                render();
+              }
+            }),
+          );
+          return btn;
+        };
+
+        reportNodes.push(
+          el(
+            "div",
+            { class: "library-row library-import-list-row" },
+            el(
+              "div",
+              { class: "library-row-meta" },
+              el("div", { class: "track-title", text: String(entry.name || "") }),
+              el("div", {
+                class: "track-artist",
+                text: t("libraryImportSummary", {
+                  found: Number(entry.found) || 0,
+                  doubtful: Number(entry.doubtful) || 0,
+                  missing: Number(entry.missing) || 0,
+                }),
+              }),
+            ),
+            el(
+              "div",
+              { class: "library-row-actions" },
+              mkSaveBtn("playlist", t("libraryImportSavePlaylist")),
+              mkSaveBtn("favorites", t("libraryImportSaveFavorites")),
+            ),
+          ),
+        );
+      }
+    }
+
+    return el(
+      "section",
+      { class: "surface-card library-import-card" },
+      el("h2", { class: "section-title", text: t("libraryImportTitle") }),
+      el("p", { class: "settings-hint", text: t("libraryImportHint") }),
+      el("div", { class: "library-form" }, fileInput),
+      importBusy ? el("p", { class: "loading-state", text: t("stateLoading") }) : null,
+      importNote
+        ? el("p", {
+            class: `note${importNoteKind ? ` ${importNoteKind}` : ""}`,
+            role: "status",
+            text: importNote,
+          })
+        : null,
+      reportNodes.length ? el("div", { class: "library-list" }, ...reportNodes) : null,
+    );
+  }
+
   function renderTabs() {
     const items = [
       { id: "favorites", key: "libraryFavorites" },
@@ -630,8 +1006,10 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
             "aria-selected": String(activeTab === item.id),
             onClick: () => {
               if (activeTab === item.id && !activePlaylist) return;
+              flushPendingDelete();
               activeTab = item.id;
               activePlaylist = null;
+              playlistFilterQuery = "";
               loadTab(item.id);
             },
           },
@@ -716,7 +1094,23 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
       t("artistPlayAll"),
     );
 
-    const rows = favorites.map((track, idx) => {
+    const visibleFavorites = favorites.filter((track) => matchesFilter(track, favFilterQuery));
+    const filterInput = el("input", {
+      type: "search",
+      class: "library-filter-select",
+      value: favFilterQuery,
+      placeholder: t("libraryFilterPlaceholder"),
+      "aria-label": t("libraryFilterPlaceholder"),
+      dataset: { filter: "favorites-search" },
+      onInput: (ev) => {
+        favFilterQuery = String((ev && ev.target && ev.target.value) || "");
+        render();
+      },
+    });
+    if (favFilterQuery) filterInput.value = favFilterQuery;
+
+    const rows = visibleFavorites.map((track) => {
+      const origIdx = favorites.indexOf(track);
       const removeBtn = el(
         "button",
         {
@@ -727,23 +1121,31 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
         },
         t("libraryRemoveFavorite"),
       );
-      removeBtn.addEventListener(
-        "click",
-        once(removeBtn, async () => {
-          if (!api || typeof api.removeFavorite !== "function") return;
-          try {
-            await api.removeFavorite(track.id);
-            if (disposed) return;
-            favorites = favorites.filter((row) => row.id !== track.id);
-            setNote(t("stateSaved"), "ok");
-            render();
-          } catch (err) {
-            if (disposed) return;
-            setNote(errorText(err), "error");
-            render();
-          }
-        }),
-      );
+      removeBtn.addEventListener("click", () => {
+        if (!api || typeof api.removeFavorite !== "function") return;
+        const snapshotIdx = favorites.findIndex((row) => row.id === track.id);
+        scheduleTrackDelete({
+          kind: "favorite",
+          track,
+          origIndex: snapshotIdx >= 0 ? snapshotIdx : 0,
+          commit: async () => {
+            try {
+              await api.removeFavorite(track.id);
+              if (disposed) return;
+              setNote(t("stateSaved"), "ok");
+              render();
+            } catch (err) {
+              if (disposed) return;
+              const restorePos = Math.max(0, Math.min(snapshotIdx >= 0 ? snapshotIdx : 0, favorites.length));
+              if (!favorites.some((row) => row.id === track.id)) {
+                favorites.splice(restorePos, 0, track);
+              }
+              setNote(errorText(err), "error");
+              render();
+            }
+          },
+        });
+      });
 
       const dur = formatDuration(track);
       const trackRating = getTrackRating(track);
@@ -771,12 +1173,13 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
             "button",
             {
               type: "button",
-              class: "btn-primary",
+              class: "btn-icon btn-primary",
               disabled: track.playable === false,
               "aria-label": t("trackPlay"),
-              onClick: () => playTracks(favorites, idx),
+              title: t("trackPlay"),
+              onClick: () => playTracks(favorites, origIdx >= 0 ? origIdx : 0),
             },
-            "▶",
+            createIcon("play", { className: "ui-icon ui-icon-sm" }),
           ),
           el(
             "button",
@@ -796,8 +1199,10 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
     return el(
       "div",
       null,
-      el("div", { class: "library-toolbar" }, playAllBtn, filtersBar),
-      el("div", { class: "library-list" }, ...rows),
+      el("div", { class: "library-toolbar" }, playAllBtn, filterInput, filtersBar),
+      rows.length
+        ? el("div", { class: "library-list" }, ...rows)
+        : el("p", { class: "empty-state", text: t("searchNoResults") }),
     );
   }
 
@@ -813,8 +1218,14 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
         class: "btn-ghost",
         dataset: { action: "playlist-back" },
         onClick: () => {
+          flushPendingDelete();
+          if (ctx && typeof ctx.navigate === "function") {
+            ctx.navigate("library", { tab: "playlists" });
+            return;
+          }
           activePlaylist = null;
           confirmDeletePlaylist = false;
+          playlistFilterQuery = "";
           loadTab("playlists");
         },
       },
@@ -830,7 +1241,7 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
       placeholder: t("libraryPlaylistName"),
       "aria-label": t("libraryPlaylistName"),
     });
-    const renameBtn = el("button", { type: "submit" }, t("libraryPlaylistRename"));
+    const renameBtn = el("button", { type: "submit", class: "btn" }, t("libraryPlaylistRename"));
     const renameForm = el(
       "form",
       {
@@ -845,6 +1256,7 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
             await api.renamePlaylist(plId, nextName);
             if (disposed) return;
             playlists = playlists.map((row) => (row.id === plId ? { ...row, name: nextName } : row));
+            notifySidebarChanged();
             if (!isViewingPlaylist(plId, plSeq)) return;
             activePlaylist.name = nextName;
             setNote(t("stateSaved"), "ok");
@@ -895,7 +1307,12 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
             await api.deletePlaylist(plId);
             if (disposed) return;
             playlists = playlists.filter((row) => row.id !== plId);
+            notifySidebarChanged();
             if (isViewingPlaylist(plId, plSeq)) {
+              if (ctx && typeof ctx.navigate === "function") {
+                ctx.navigate("library", { tab: "playlists" });
+                return;
+              }
               activePlaylist = null;
               confirmDeletePlaylist = false;
               playlistSeq += 1;
@@ -1051,26 +1468,43 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
               },
               t("libraryPlaylistRemoveTrack"),
             );
-            removeBtn.addEventListener(
-              "click",
-              once(removeBtn, async () => {
-                if (!api || typeof api.removePlaylistTrack !== "function" || mutatingPlaylistIds.has(plId)) return;
-                mutatingPlaylistIds.add(plId);
-                render();
-                try {
-                  await api.removePlaylistTrack(plId, track.id);
-                  if (!isViewingPlaylistId(plId)) return;
-                  activePlaylist.tracks = activePlaylist.tracks.filter((row) => row.id !== track.id);
-                  setNote(t("stateSaved"), "ok");
-                } catch (err) {
-                  if (!isViewingPlaylistId(plId)) return;
-                  setNote(errorText(err), "error");
-                } finally {
-                  mutatingPlaylistIds.delete(plId);
+            removeBtn.addEventListener("click", () => {
+              if (!api || typeof api.removePlaylistTrack !== "function" || mutatingPlaylistIds.has(plId)) return;
+              const snapshotIdx = activePlaylist ? activePlaylist.tracks.findIndex((row) => row.id === track.id) : idx;
+              scheduleTrackDelete({
+                kind: "playlistTrack",
+                plId,
+                track,
+                origIndex: snapshotIdx >= 0 ? snapshotIdx : idx,
+                commit: async () => {
+                  if (mutatingPlaylistIds.has(plId)) return;
+                  mutatingPlaylistIds.add(plId);
                   if (isViewingPlaylistId(plId)) render();
-                }
-              }),
-            );
+                  try {
+                    await api.removePlaylistTrack(plId, track.id);
+                    notifySidebarChanged();
+                    if (!isViewingPlaylistId(plId)) return;
+                    activePlaylist.tracks = activePlaylist.tracks.filter((row) => row.id !== track.id);
+                    setNote(t("stateSaved"), "ok");
+                  } catch (err) {
+                    if (!isViewingPlaylistId(plId)) return;
+                    if (activePlaylist && activePlaylist.id === plId) {
+                      const restorePos = Math.max(
+                        0,
+                        Math.min(snapshotIdx >= 0 ? snapshotIdx : 0, activePlaylist.tracks.length),
+                      );
+                      if (!activePlaylist.tracks.some((row) => row.id === track.id)) {
+                        activePlaylist.tracks.splice(restorePos, 0, track);
+                      }
+                    }
+                    setNote(errorText(err), "error");
+                  } finally {
+                    mutatingPlaylistIds.delete(plId);
+                    if (isViewingPlaylistId(plId)) render();
+                  }
+                },
+              });
+            });
 
             const dur = formatDuration(track);
             return el(
@@ -1091,12 +1525,13 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
                   "button",
                   {
                     type: "button",
-                    class: "btn-primary",
+                    class: "btn-icon btn-primary",
                     disabled: track.playable === false || Boolean(track.missing),
                     "aria-label": t("trackPlay"),
+                    title: t("trackPlay"),
                     onClick: () => playTracks(pl.tracks, idx),
                   },
-                  "▶",
+                  createIcon("play", { className: "ui-icon ui-icon-sm" }),
                 ),
                 upBtn,
                 downBtn,
@@ -1153,7 +1588,9 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
             nameInput.value = "";
             if (created && created.id) {
               playlists = [...playlists, created];
+              notifySidebarChanged();
             } else {
+              notifySidebarChanged();
               await loadTab("playlists");
               return;
             }
@@ -1183,7 +1620,13 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
                 type: "button",
                 class: "playlist-card",
                 dataset: { openPlaylistId: pl.id },
-                onClick: () => openPlaylist(pl.id),
+                onClick: () => {
+                  if (ctx && typeof ctx.navigate === "function") {
+                    ctx.navigate("library", { tab: "playlists", playlistId: pl.id });
+                    return;
+                  }
+                  openPlaylist(pl.id);
+                },
               },
               el("span", { class: "track-title", text: String(pl.name || "") }),
               el("span", {
@@ -1195,7 +1638,7 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
         )
       : el("p", { class: "empty-state", text: t("libraryPlaylistsEmpty") });
 
-    return el("div", null, createForm, grid);
+    return el("div", null, createForm, grid, renderImportCard());
   }
 
   function renderRatings() {
@@ -1323,17 +1766,55 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
             "button",
             {
               type: "button",
-              class: "btn-primary",
+              class: "btn-icon btn-primary",
               disabled: track.playable === false,
               "aria-label": t("trackPlay"),
+              title: t("trackPlay"),
               onClick: () => playTracks(ratings, idx),
             },
-            "▶",
+            createIcon("play", { className: "ui-icon ui-icon-sm" }),
           ),
         ),
       ),
     );
-    return el("div", null, toolbar, listEl);
+    const loadMoreRatingsBtn = ratingsHasMore
+      ? el(
+          "button",
+          {
+            type: "button",
+            class: "btn-ghost",
+            dataset: { action: "load-more-ratings" },
+            onClick: async () => {
+              if (!api || typeof api.getRatings !== "function") return;
+              const rParams = {
+                disliked: ratingsDisliked,
+                sort: ratingsSort,
+                limit: PAGE_LIMIT,
+                offset: ratings.length,
+              };
+              if (!ratingsDisliked) rParams.min_stars = ratingsMinStars;
+              try {
+                const res = await api.getRatings(rParams, { signal: nextSignal() });
+                if (disposed || activeTab !== "ratings") return;
+                const nextRows = extractTracks(res);
+                ratings = [...ratings, ...nextRows];
+                const total = res && res.total !== undefined ? Number(res.total) : NaN;
+                ratingsHasMore = Number.isFinite(total)
+                  ? ratings.length < total
+                  : nextRows.length >= PAGE_LIMIT;
+                render();
+              } catch (err) {
+                if (disposed || (err && err.name === "AbortError")) return;
+                setNote(errorText(err), "error");
+                render();
+              }
+            },
+          },
+          t("homeLoadMore"),
+        )
+      : null;
+
+    return el("div", null, toolbar, listEl, loadMoreRatingsBtn);
   }
 
   function renderHistory() {
@@ -1352,7 +1833,7 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
       "button",
       {
         type: "button",
-        class: paused ? "btn-primary" : "",
+        class: paused ? "btn-primary" : "btn",
         dataset: { action: "toggle-history-pause" },
       },
       t(paused ? "libraryHistoryResume" : "libraryHistoryPause"),
@@ -1511,12 +1992,13 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
                   "button",
                   {
                     type: "button",
-                    class: "btn-primary",
+                    class: "btn-icon btn-primary",
                     disabled: item.playable === false,
                     "aria-label": t("trackPlay"),
+                    title: t("trackPlay"),
                     onClick: () => playTracks(historyItems, idx),
                   },
-                  "▶",
+                  createIcon("play", { className: "ui-icon ui-icon-sm" }),
                 ),
                 el(
                   "button",
@@ -1535,7 +2017,40 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
         )
       : el("p", { class: "empty-state", text: t("libraryHistoryEmpty") });
 
-    return el("div", null, pauseCard, confirmBar, listEl);
+    const loadMoreHistoryBtn = historyHasMore
+      ? el(
+          "button",
+          {
+            type: "button",
+            class: "btn-ghost",
+            dataset: { action: "load-more-history" },
+            onClick: async () => {
+              if (!api || typeof api.getHistory !== "function") return;
+              try {
+                const res = await api.getHistory(
+                  { limit: PAGE_LIMIT, offset: historyItems.length },
+                  { signal: nextSignal() },
+                );
+                if (disposed || activeTab !== "history") return;
+                const nextRows = extractTracks(res);
+                historyItems = [...historyItems, ...nextRows];
+                const total = res && res.total !== undefined ? Number(res.total) : NaN;
+                historyHasMore = Number.isFinite(total)
+                  ? historyItems.length < total
+                  : nextRows.length >= PAGE_LIMIT;
+                render();
+              } catch (err) {
+                if (disposed || (err && err.name === "AbortError")) return;
+                setNote(errorText(err), "error");
+                render();
+              }
+            },
+          },
+          t("homeLoadMore"),
+        )
+      : null;
+
+    return el("div", null, pauseCard, confirmBar, listEl, loadMoreHistoryBtn);
   }
 
   function renderBody() {
@@ -1552,22 +2067,50 @@ export function mountLibraryView(root, ctx = {}, params = {}) {
     const noteEl = noteText
       ? el("p", { class: `note${noteKind ? ` ${noteKind}` : ""}`, role: "status", text: noteText })
       : null;
+    const undoBanner =
+      pendingDelete && !(ctx && typeof ctx.showNotice === "function")
+        ? el(
+            "div",
+            { class: "toast", role: "status", dataset: { undoBanner: "true" } },
+            el("span", { text: pendingDelete.label }),
+            el(
+              "button",
+              {
+                type: "button",
+                class: "toast-action-btn",
+                dataset: { action: "undo-delete" },
+                onClick: undoPendingDelete,
+              },
+              t("libraryUndo"),
+            ),
+          )
+        : null;
     root.append(
       ...[
         el("h1", { class: "screen-title", text: t("libraryTitle") }),
+        renderMediaShortcuts(),
         renderTabs(),
         noteEl,
         renderBody(),
+        undoBanner,
       ].filter(Boolean),
     );
   }
 
-  loadTab(activeTab);
+  if (initialPlaylistId) {
+    openPlaylist(initialPlaylistId);
+  } else {
+    loadTab(activeTab);
+  }
 
   return {
     dispose() {
       if (disposed) return;
+      flushPendingDelete();
       disposed = true;
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("pagehide", onPageHideFlush);
+      }
       clearPauseTimer();
       closeDialog();
       if (controller) {

@@ -2,9 +2,10 @@
 
 English | [Русский](README.ru.md)
 
-Apertonodo is a self-hosted music server. Apertono is its Android app.
-You search a catalog, press Play, and the music starts. Your own music folder
-works too.
+Apertonodo is a self-hosted music, podcast, and audiobook server. Apertono is
+its client family across **Web / PWA** (`/app/`), **Desktop** (macOS & Windows),
+and **Android** (plus OpenSubsonic at `/rest/`). You search a catalog, press Play,
+and the music starts. Your own music folder works too.
 
 Apertonodo contains no music sources; extensions are installed by the user.
 The list of extensions: [github.com/apertono/extensions](https://github.com/apertono/extensions).
@@ -17,6 +18,16 @@ The list of extensions: [github.com/apertono/extensions](https://github.com/aper
   `lyrics` (LRCLIB lyrics). More extensions, including source extensions: https://github.com/apertono/extensions
 - **Accounts.** Every person has a name and a password. No ads, no third-party analytics or tracking.
 - **Web, Desktop & OpenSubsonic.** Built-in Web / PWA player at `/app/` with persistent sessions, M3U8/XSPF playlist export, and optional privacy-safe client error reports (`POST /v1/reports`), thin Tauri v2 desktop wrapper (`v0.9.7` for macOS & Windows from GitHub Releases with `/v1/health` pre-check, cancelable connect, local diagnostic log, and macOS Local Network helper), and OpenSubsonic API at `/rest/`.
+
+## Screenshots (Dark Obsidian 2.0)
+
+| Desktop — Catalog & Now Playing | Desktop — Library & Import |
+|---|---|
+| ![Apertono Web/Desktop catalog and Now Playing drawer](docs/screenshots/desktop-catalog-player.png) | ![Apertono Web/Desktop library and playlist import wizard](docs/screenshots/desktop-library-import.png) |
+
+<p align="center">
+  <img src="docs/screenshots/mobile-player.png" alt="Apertono mobile PWA compact player and 5-tab navigation" width="320">
+</p>
 
 ## Status: v0.9.7-beta (pre-1.0)
 
@@ -72,7 +83,19 @@ By default the server searches the online MusicBrainz and writes one line at sta
 If the app says "The catalog is not responding" (the server log: `catalog search failed: TimeoutError`), the machine cannot reach `musicbrainz.org` (it is blocked in some
 countries). Set `MUSICBRAINZ_PROXY` in `.env` to an HTTP(S) proxy that can, then `docker compose up -d api`.
 
-## Install the app
+## Install the app (Web, Desktop & Android)
+
+### Web / PWA (browser, iOS, desktop)
+
+Open `http://<server address>:8088/app/` (or `https://<your domain>/app/` behind a reverse proxy) — visiting `/` redirects to `/app/` automatically. Sign in with `admin` and the password printed by `install.sh`. Over HTTPS you can install Apertono as a PWA ("Add to Home Screen" / browser install icon).
+
+### Desktop (macOS & Windows)
+
+Download the desktop wrapper from the **Releases** page, launch **Apertono**, enter your server URL, and sign in. On macOS the app stays running in the menu bar tray when you close the window; choose **Quit** from the tray or app menu to exit completely.
+
+> **macOS note:** Release builds are currently ad-hoc signed for Apple Silicon (`arm64`, macOS 12+). On first launch macOS Gatekeeper may ask you to allow the app in *System Settings → Privacy & Security* (or right-click → Open).
+
+### Android
 
 1. Open the **Releases** page of this repository and download the latest `.apk`.
 2. Open the file on the phone and allow installation from this source.
@@ -80,8 +103,34 @@ countries). Set `MUSICBRAINZ_PROXY` in `.env` to an HTTP(S) proxy that can, then
 3. Start Apertono. Enter the server address (`http://<server address>:8088`),
    the name `admin` and the password printed by `install.sh`.
 
-The phone must reach the server: the same Wi-Fi, or a public address behind a
+The client must reach the server: the same Wi-Fi, or a public address behind a
 reverse proxy (below).
+
+### Release assets guide
+
+| Asset | Platform | Notes |
+|---|---|---|
+| `*.apk` | Android 7.0+ (`minSdk 24`) | Universal APK (`app.apertono.player`) |
+| `*.dmg` | macOS 12+ (Apple Silicon `arm64`) | Ad-hoc signed; allow in Privacy & Security on first run |
+| `*-setup.exe` | Windows 10/11 (`x64`) | Per-user NSIS installer |
+| Web / PWA | Any modern browser | Built into the server at `/app/` — no separate download |
+
+## `/admin` and Invite Codes
+
+Open `http://<server address>:8088/admin` (or `https://<your domain>/admin`) and sign in as an administrator to check server status, add people, issue one-time sign-in codes, or revoke signed-in devices.
+
+- Administrators never set passwords for other users. Clicking **Add** or **New sign-in code** generates a one-time invite code (shown once, alongside the `/app/` web player URL).
+- The invited user opens `/app/` (or the Desktop / Android app), switches to **Invite code**, enters their username, the one-time code, and chooses their own password.
+
+## Import from Spotify, Apple Music, M3U8, XSPF, and PLS
+
+You can import existing libraries and playlists right from **Library → Playlists → Import** in the Web / Desktop player (or via `POST /v1/imports`):
+
+- **Spotify** — official privacy export ZIP (`YourLibrary.json`, `Playlist*.json`)
+- **Apple Music / iTunes** — exported `Library.xml`
+- **Standard playlists** — `.m3u` / `.m3u8`, `.xspf`, `.pls`, or plain text `Artist - Track` lists
+
+If you run behind nginx, make sure `client_max_body_size 16m;` is enabled (see [docs/reverse-proxy.md](docs/reverse-proxy.md)).
 
 ## Your music
 

@@ -33,7 +33,12 @@ FORBIDDEN_TEXT = (
 )
 ALLOWED_LOCAL_STORAGE_FILES = frozenset({"api.js", "app.js"})
 ALLOWED_LOCAL_STORAGE_KEY_IDENTIFIERS = frozenset(
-    {"PENDING_LOGOUT_STORAGE_KEY", "ERROR_REPORTS_STORAGE_KEY"}
+    {
+        "PENDING_LOGOUT_STORAGE_KEY",
+        "ERROR_REPORTS_STORAGE_KEY",
+        "LAYOUT_PREFS_STORAGE_KEY",
+        "DEVICE_PREFS_STORAGE_KEY",
+    }
 )
 
 CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
@@ -378,7 +383,10 @@ test("api.js login -> media-cookie, credentials policy, errors, logout, and mult
     (err) => err instanceof ApiError && err.status === 503 && err.code === "unavailable",
   );
 
-  // 401 clears session and invokes onUnauthorized
+  // 401 clears session and invokes onUnauthorized when web-refresh also returns 401
+  handlers.set("POST /v1/auth/web-refresh", () =>
+    makeResp(401, { code: "unauthorized", detail: "Session expired" }),
+  );
   handlers.set("GET /v1/playlists", () =>
     makeResp(401, { code: "unauthorized", detail: "Expired" }),
   );
@@ -1051,6 +1059,117 @@ test("P2-02 401 triggers single-flight web-refresh, retries safe GET once, never
     assert.equal(postMutateAttempts, 1);
     assert.equal(refreshCalls, 2);
     assert.equal(unauthCalls, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    client.dispose();
+  }
+});
+
+test("EXTRA-B-01 401 on media-cookie inside refreshAccessToken completes without deadlock", async () => {
+  const { createApiClient } = await load("api.js");
+  const origFetch = globalThis.fetch;
+  let mediaCookieCalls = 0;
+  let refreshCalls = 0;
+  let favAttempts = 0;
+  const jsonResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "application/json" : null) },
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  });
+  globalThis.fetch = async (url, init) => {
+    const pathStr = String(url).split("?")[0];
+    const auth = (init && init.headers && init.headers.Authorization) || "";
+    if (pathStr === "/v1/auth/login") return jsonResp(200, { token: "tok-1", user_id: "u1" });
+    if (pathStr === "/v1/auth/web-session") return jsonResp(200, { status: "ok" });
+    if (pathStr === "/v1/auth/media-cookie") {
+      mediaCookieCalls += 1;
+      return jsonResp(401, { code: "unauthorized" });
+    }
+    if (pathStr === "/v1/auth/web-refresh") {
+      refreshCalls += 1;
+      return jsonResp(200, { token: "tok-2", user_id: "u1", username: "alice" });
+    }
+    if (pathStr === "/v1/favorites") {
+      favAttempts += 1;
+      return auth === "Bearer tok-2" ? jsonResp(200, { tracks: [] }) : jsonResp(401, { code: "unauthorized" });
+    }
+    return jsonResp(200, {});
+  };
+  const client = createApiClient();
+  try {
+    await client.login("alice", "pw");
+    assert.equal(client.getUser().id, "u1"); // NEW-02 flat user_id preserved
+    const res = await client.getFavorites();
+    assert.deepEqual(res, { tracks: [] });
+    assert.equal(refreshCalls, 1);
+    assert.equal(favAttempts, 2);
+    assert.ok(mediaCookieCalls >= 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    client.dispose();
+  }
+});
+
+test("NEW-01/NEW-03 principal mismatch blocks cross-account retry and 503 on web-refresh does not logout", async () => {
+  const { createApiClient, ApiError } = await load("api.js");
+  const origFetch = globalThis.fetch;
+  let unauthCount = 0;
+  let accountChangedCount = 0;
+  let refreshMode = "503";
+  let playbackAttempts = 0;
+  const jsonResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "application/json" : null) },
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  });
+  globalThis.fetch = async (url, init) => {
+    const pathStr = String(url).split("?")[0];
+    const auth = (init && init.headers && init.headers.Authorization) || "";
+    if (pathStr === "/v1/auth/login") return jsonResp(200, { token: "tok-a", user_id: "user-A" });
+    if (pathStr === "/v1/auth/web-session") return jsonResp(200, { status: "ok" });
+    if (pathStr === "/v1/auth/media-cookie") return jsonResp(200, { status: "ok", expires_in: 1800 });
+    if (pathStr === "/v1/auth/web-refresh") {
+      if (refreshMode === "503") return jsonResp(503, { code: "unavailable" });
+      if (refreshMode === "other_user") return jsonResp(200, { token: "tok-b", user_id: "user-B", username: "bob" });
+      return jsonResp(200, { token: "tok-a2", user_id: "user-A", username: "alice" });
+    }
+    if (pathStr === "/v1/playback") {
+      playbackAttempts += 1;
+      return auth === "Bearer tok-a2" ? jsonResp(200, { token: "stream-ok" }) : jsonResp(401, { code: "unauthorized" });
+    }
+    return jsonResp(200, {});
+  };
+  const client = createApiClient({
+    onUnauthorized: () => { unauthCount += 1; },
+    onAccountChanged: () => { accountChangedCount += 1; },
+  });
+  try {
+    await client.login("alice", "pw");
+    // 503 on web-refresh preserves in-memory session
+    await assert.rejects(
+      () => client.startPlayback("tr-1"),
+      (err) => err instanceof ApiError && err.status === 503,
+    );
+    assert.equal(unauthCount, 0);
+    assert.equal(client.isAuthenticated(), true);
+
+    // Same user refresh retries POST /v1/playback once
+    refreshMode = "same_user";
+    const okPlay = await client.startPlayback("tr-1");
+    assert.deepEqual(okPlay, { token: "stream-ok" });
+
+    // Re-login as user-A, then refresh returns user-B -> must NOT retry as user-B
+    await client.login("alice", "pw");
+    const prevAttempts = playbackAttempts;
+    refreshMode = "other_user";
+    await assert.rejects(() => client.startPlayback("tr-1"));
+    assert.equal(playbackAttempts, prevAttempts + 1);
+    assert.equal(client.isAuthenticated(), false);
+    assert.ok(accountChangedCount >= 2);
   } finally {
     globalThis.fetch = origFetch;
     client.dispose();

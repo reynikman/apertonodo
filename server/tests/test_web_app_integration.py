@@ -42,7 +42,12 @@ FORBIDDEN_TEXT = (
 )
 ALLOWED_LOCAL_STORAGE_FILES = frozenset({"api.js", "app.js"})
 ALLOWED_LOCAL_STORAGE_KEY_IDENTIFIERS = frozenset(
-    {"PENDING_LOGOUT_STORAGE_KEY", "ERROR_REPORTS_STORAGE_KEY", "LAYOUT_PREFS_STORAGE_KEY"}
+    {
+        "PENDING_LOGOUT_STORAGE_KEY",
+        "ERROR_REPORTS_STORAGE_KEY",
+        "LAYOUT_PREFS_STORAGE_KEY",
+        "DEVICE_PREFS_STORAGE_KEY",
+    }
 )
 
 NODE_INTEGRATION_TEST = r"""
@@ -370,7 +375,7 @@ test("mountPlayerChrome wires state/time/queue/error events, seek in-place, lyri
   const favCalls = [];
   const api = {
     isAuthenticated: () => true,
-    favoritesContains: async (ids) => ({ favorites: ids[0] === "t1" ? ["t1"] : [] }),
+    favoritesContains: async (ids) => ({ track_ids: ids[0] === "t1" ? ["t1"] : [] }),
     addFavorite: async (id) => { favCalls.push(["add", id]); },
     removeFavorite: async (id) => { favCalls.push(["remove", id]); },
   };
@@ -504,20 +509,30 @@ test("mountPlayerChrome disables favorite until loaded and then toggles real sta
     removeFavorite: async (id) => { favCalls.push(["remove", id]); },
   };
   const chrome = mountPlayerChrome(bar, drawer, { player, api, toastEl: toast });
+  chrome.openDrawerTab("now");
   const favBtn = findAll(bar, (n) => n.dataset?.action === "favorite")[0];
+  const nowFavBtn = findAll(drawer, (n) => n.dataset?.action === "now-favorite")[0];
+  assert.ok(nowFavBtn);
   assert.equal(favBtn.disabled, true);
+  assert.equal(nowFavBtn.disabled, true);
   assert.equal(favBtn.getAttribute("aria-busy"), "true");
   favBtn.dispatch("click");
   await flush();
   assert.deepEqual(favCalls, []);
 
-  resolveFav({ favorites: ["t-fav"] });
+  resolveFav({ track_ids: ["t-fav"] });
   await flush();
+  const liveNowFavBtn = findAll(drawer, (n) => n.dataset?.action === "now-favorite")[0];
+  assert.ok(liveNowFavBtn);
   assert.equal(favBtn.disabled, false);
+  assert.equal(liveNowFavBtn.disabled, false);
   assert.equal(favBtn.getAttribute("aria-pressed"), "true");
-  favBtn.dispatch("click");
+  assert.equal(liveNowFavBtn.getAttribute("aria-pressed"), "true");
+  liveNowFavBtn.dispatch("click");
   await flush();
   assert.deepEqual(favCalls, [["remove", "t-fav"]]);
+  assert.equal(favBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(liveNowFavBtn.getAttribute("aria-pressed"), "false");
   chrome.dispose();
 });
 

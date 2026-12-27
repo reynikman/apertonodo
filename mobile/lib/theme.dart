@@ -17,7 +17,7 @@ abstract final class ApertonoColors {
   static const textPrimary = Color(0xFFFFFFFF);
   static const inkOnLight = Color(0xDD000000);
   static const textSecondary = Color(0xFF8C93A4);
-  static const textMuted = Color(0xFF5D6574);
+  static const textMuted = Color(0xFF848C9C);
   static const error = Color(0xFFFFB4AB);
   static const shadow = Color(0x99000000);
   static const progressTrack = Color(0xFF1B1F26);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -72,6 +73,18 @@ async def _load(
     )
 
 
+def _decode_and_parse(
+    file_name: str | None, raw_b64: str, accept_language: str | None
+) -> list[Any]:
+    if len(raw_b64) > _MAX_BASE64:
+        raise ImportFormatError("too_large", "Файл больше 10 МиБ.")
+    try:
+        data = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ImportFormatError("bad_file", "Не удалось прочитать base64 файла.") from None
+    return parse_import(file_name, data, accept_language=accept_language)
+
+
 @router.post("/v1/imports")
 async def import_create(request: Request) -> Any:
     lang = request.headers.get("accept-language")
@@ -84,13 +97,7 @@ async def import_create(request: Request) -> Any:
     ):
         return _format_error(ImportFormatError("bad_file", "Не удалось прочитать файл."), lang)
     try:
-        if len(body["data"]) > _MAX_BASE64:
-            raise ImportFormatError("too_large", "Файл больше 10 МиБ.")
-        try:
-            data = base64.b64decode(body["data"], validate=True)
-        except (binascii.Error, ValueError):
-            raise ImportFormatError("bad_file", "Не удалось прочитать base64 файла.") from None
-        lists = parse_import(body.get("name"), data, accept_language=lang)
+        lists = await asyncio.to_thread(_decode_and_parse, body.get("name"), body["data"], lang)
     except ImportFormatError as exc:
         return _format_error(exc, lang)
 

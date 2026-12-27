@@ -394,7 +394,12 @@ export function mountPodcastsView(root, ctx) {
     const body = el(
       "div",
       { class: "media-row-main" },
-      el("div", { class: "track-title media-row-title", text: String(ep.title || ep.guid || "") }),
+      el(
+        "div",
+        { class: "track-title media-row-title" },
+        String(ep.title || ep.guid || ""),
+        done ? el("span", { class: "badge media-played-badge", text: translate(ctx, "podcastsPlayed") }) : null,
+      ),
       metaParts.length > 0
         ? el("div", { class: "track-artist media-row-meta mono-time", text: metaParts.join(" · ") })
         : null,
@@ -438,6 +443,18 @@ export function mountPodcastsView(root, ctx) {
         translate(ctx, "podcastsEpisodes"),
       );
       actions.push(openBtn);
+    } else if (!isSubscribed && api && typeof api.previewPodcast === "function") {
+      const previewBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "media-btn btn-ghost",
+          dataset: { action: "preview-podcast" },
+          onClick: () => openPodcastPreview(pod),
+        },
+        translate(ctx, "podcastsPreview"),
+      );
+      actions.push(previewBtn);
     }
 
     if (isSubscribed) {
@@ -584,6 +601,72 @@ export function mountPodcastsView(root, ctx) {
     }
   }
 
+  async function openPodcastPreview(pod) {
+    const seq = ++renderSeq;
+    const signal = abortScope.next();
+    const statusHost = el("div", { class: "media-banner-host" });
+    renderShell(renderStatus(translate(ctx, "stateLoading")), { statusHost });
+    try {
+      const epRes = await api.previewPodcast(pod.feed_url, { signal });
+      if (!isAlive(seq)) return;
+      const episodes = epRes && Array.isArray(epRes.episodes) ? epRes.episodes : [];
+      const backBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "media-btn",
+          onClick: () => {
+            setBanner(null);
+            renderSearchView(lastSearchResults);
+          },
+        },
+        translate(ctx, "stateBack"),
+      );
+      const subBtn = el(
+        "button",
+        { type: "button", class: "btn-primary media-btn", dataset: { action: "subscribe" } },
+        translate(ctx, "podcastsSubscribe"),
+      );
+      subBtn.addEventListener(
+        "click",
+        once(subBtn, async () => {
+          await api.subscribePodcast({ feed_url: pod.feed_url });
+          if (disposed) return;
+          subscribedUrls.add(String(pod.feed_url || ""));
+          setBanner(translate(ctx, "stateSaved"), false);
+          activeTab = "subscriptions";
+          openPodcast(pod);
+        }),
+      );
+      const detailHeader = el(
+        "div",
+        { class: "media-card media-detail-header" },
+        coverImg(podcastCoverUrl(pod.image), pod.title || "", "cover media-cover-lg"),
+        el(
+          "div",
+          { class: "media-row-main" },
+          el("h2", { class: "section-title media-detail-title", text: String(pod.title || "") }),
+          pod.author ? el("div", { class: "track-artist", text: String(pod.author) }) : null,
+          el("div", { class: "media-row-actions" }, backBtn, subBtn),
+        ),
+      );
+      const epList = el("div", { class: "media-list" });
+      if (episodes.length === 0) {
+        epList.append(el("p", { class: "media-empty", text: translate(ctx, "podcastsEpisodesEmpty") }));
+      } else {
+        for (const ep of episodes) {
+          epList.append(
+            renderEpisodeRow(ep, pod.feed_url, pod.title || "", pod.image || null, statusHost, false),
+          );
+        }
+      }
+      renderShell(el("div", { class: "media-section" }, detailHeader, epList), { statusHost });
+    } catch (err) {
+      if (!isAlive(seq)) return;
+      renderShell(renderErrorState(ctx, err, () => openPodcastPreview(pod)), { statusHost });
+    }
+  }
+
   async function openPodcast(pod) {
     selectedPodcast = pod;
     const seq = ++renderSeq;
@@ -705,7 +788,7 @@ export function mountPodcastsView(root, ctx) {
         } else {
           for (const ep of episodes) {
             list.append(
-              renderEpisodeRow(ep, ep.feed_url || "", ep.feed_title || "", ep.image || null, statusHost, false),
+              renderEpisodeRow(ep, ep.feed_url || "", ep.feed_title || "", ep.image || null, statusHost, true),
             );
           }
         }
@@ -852,7 +935,7 @@ export function mountBooksView(root, ctx) {
     const saved = bookId ? positionsMap.get(bookId) : null;
     if (saved) {
       meta.push(
-        `${translate(ctx, "booksProgress")}: ${translate(ctx, "booksPlayPart", { part: saved.part })} · ${fmtTime(saved.position_ms / 1000)}`,
+        `${translate(ctx, "booksProgress")}: ${translate(ctx, "booksPartNumber", { part: saved.part })} · ${fmtTime(saved.position_ms / 1000)}`,
       );
     }
 

@@ -16,10 +16,14 @@ from app.import_messages import localized
 
 MAX_BYTES = 10 * 1024 * 1024
 MAX_ROWS = 10_000
+MAX_LISTS = 200
+MAX_TOTAL_ROWS = 50_000
 
 _SPACED_DASH = re.compile(r"(?<=\s)[—–-](?=\s)")
 _TEXT_NUMBER = re.compile(r"^(?:[0-9]+[.)]\s+|0[0-9]+\s+)")
 _TRACK_NUMBER = re.compile(r"^[0-9]+(?:\s*[-.)]\s*|\s+)")
+_XSPF_ROOT_RE = re.compile(r"<(?:[A-Za-z0-9_.-]+:)?playlist\b", re.IGNORECASE)
+_PLIST_ROOT_RE = re.compile(r"<!DOCTYPE\s+plist|<plist\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -166,8 +170,17 @@ def _csv(name: str, text: str) -> ImportList:
     return ImportList(name, rows)
 
 
+def _enforce_budget(playlists: list[ImportList]) -> None:
+    if len(playlists) > MAX_LISTS:
+        raise ImportFormatError("too_many_rows", "Слишком много списков в одном импорте.")
+    total_rows = sum(len(pl.rows) for pl in playlists)
+    if total_rows > MAX_TOTAL_ROWS:
+        raise ImportFormatError("too_many_rows", "Слишком много песен в одном импорте.")
+
+
 def _zip(data: bytes, accept_language: str | None = None) -> list[ImportList]:
     playlists: list[ImportList] = []
+    total_rows = 0
     remaining = 5 * MAX_BYTES
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -178,6 +191,8 @@ def _zip(data: bytes, accept_language: str | None = None) -> list[ImportList]:
             for entry in sorted(entries, key=lambda item: item.filename):
                 if entry.is_dir() or not entry.filename.lower().endswith(".csv"):
                     continue
+                if len(playlists) >= MAX_LISTS:
+                    raise ImportFormatError("too_many_rows", "Слишком много списков в одном импорте.")
                 buffer = io.BytesIO()
                 with archive.open(entry) as source:
                     # Bound actual reads as well as the untrusted ZIP size metadata.
@@ -186,7 +201,11 @@ def _zip(data: bytes, accept_language: str | None = None) -> list[ImportList]:
                         if remaining < 0:
                             raise ImportFormatError("too_large", "Распакованный архив больше 50 МиБ.")
                         buffer.write(chunk)
-                playlists.append(_csv(_file_name(entry.filename, accept_language), _decode(buffer.getvalue())))
+                parsed = _csv(_file_name(entry.filename, accept_language), _decode(buffer.getvalue()))
+                total_rows += len(parsed.rows)
+                if total_rows > MAX_TOTAL_ROWS:
+                    raise ImportFormatError("too_many_rows", "Слишком много песен в одном импорте.")
+                playlists.append(parsed)
     except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError,
             NotImplementedError, OSError, EOFError, zlib.error):
         raise ImportFormatError("bad_file", "Не удалось прочитать ZIP-архив.") from None
@@ -207,6 +226,7 @@ def _apple(name: str, data: bytes, accept_language: str | None = None) -> list[I
     if not isinstance(entries, list):
         raise ImportFormatError("bad_file", "Неверный формат плейлистов Apple Music.")
     playlists: list[ImportList] = []
+    total_rows = 0
     for entry in entries:
         if not isinstance(entry, dict):
             raise ImportFormatError("bad_file", "Неверный формат плейлиста Apple Music.")
@@ -216,6 +236,8 @@ def _apple(name: str, data: bytes, accept_language: str | None = None) -> list[I
             continue
         else:
             playlist_name = _clean(entry.get("Name", name)) or name
+        if len(playlists) >= MAX_LISTS:
+            raise ImportFormatError("too_many_rows", "Слишком много списков в одном импорте.")
         items = entry.get("Playlist Items", [])
         if not isinstance(items, list):
             raise ImportFormatError("bad_file", "Неверный формат песен Apple Music.")
@@ -235,8 +257,22 @@ def _apple(name: str, data: bytes, accept_language: str | None = None) -> list[I
                 duration_ms=_milliseconds(track.get("Total Time")),
                 isrc=_clean(track.get("ISRC", "")),
             ))
+            total_rows += 1
+            if total_rows > MAX_TOTAL_ROWS:
+                raise ImportFormatError("too_many_rows", "Слишком много песен в одном импорте.")
         playlists.append(ImportList(playlist_name, rows))
     return playlists
+
+
+def _looks_like_xspf(text: str, suffix: str) -> bool:
+    if suffix == ".xspf":
+        return True
+    head = text.lstrip()[:2048]
+    if not head.startswith("<"):
+        return False
+    if _PLIST_ROOT_RE.search(head):
+        return False
+    return bool(_XSPF_ROOT_RE.search(head))
 
 
 def parse_import(
@@ -251,14 +287,24 @@ def parse_import(
         text = _decode(data)
         name = _file_name(file_name, accept_language=accept_language)
         suffix = PurePosixPath((file_name or "").replace("\\", "/")).suffix.lower()
-        if text.lstrip().startswith("<"):
+        stripped = text.lstrip()
+        if _looks_like_xspf(text, suffix):
+            from app.import_xspf import parse_xspf
+
+            playlists = [parse_xspf(name, data)]
+        elif stripped.startswith("<"):
             playlists = _apple(name, data, accept_language=accept_language)
-        elif text.lstrip().startswith(("#EXTM3U", "#EXTINF")) or suffix in {".m3u", ".m3u8"}:
+        elif suffix == ".pls" or stripped[:64].lower().startswith("[playlist]"):
+            from app.import_pls import parse_pls
+
+            playlists = [parse_pls(name, text)]
+        elif stripped.startswith(("#EXTM3U", "#EXTINF")) or suffix in {".m3u", ".m3u8"}:
             playlists = [_m3u(name, text)]
         elif suffix == ".csv":
             playlists = [_csv(name, text)]
         else:
             playlists = [_text(name, text)]
+    _enforce_budget(playlists)
     if not any(playlist.rows for playlist in playlists):
         raise ImportFormatError("empty", "В файле нет песен.")
     return playlists

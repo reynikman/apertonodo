@@ -258,3 +258,63 @@ def test_modules_do_not_touch_files_network_or_logs() -> None:
             "print(",
         ):
             assert word not in source, f"{name}: {word}"
+
+
+def test_parse_import_routes_xspf_and_pls_and_enforces_total_zip_budget() -> None:
+    import io
+    import zipfile
+
+    from app.import_formats import MAX_LISTS, MAX_TOTAL_ROWS, parse_import
+
+    # XSPF with XML declaration + comment + namespace is routed to parse_xspf (not Apple plist)
+    xspf_bytes = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<!-- exported playlist -->\n"
+        '<playlist version="1" xmlns="http://xspf.org/ns/0/">'
+        "<title>Road XSPF</title><trackList>"
+        "<track><creator>Kino</creator><title>Blood Type</title><duration>284000</duration></track>"
+        "</trackList></playlist>"
+    ).encode()
+    xspf_lists = parse_import("road.xspf", xspf_bytes)
+    assert len(xspf_lists) == 1
+    assert xspf_lists[0].name == "Road XSPF"
+    assert xspf_lists[0].rows == [ImportRow("Kino", "Blood Type", duration_ms=284000)]
+
+    # XSPF detected by content even with .xml suffix
+    xspf_xml_lists = parse_import("export.xml", xspf_bytes)
+    assert xspf_xml_lists[0].rows == [ImportRow("Kino", "Blood Type", duration_ms=284000)]
+
+    # PLS detected by content ([playlist]) and by .pls suffix
+    pls_bytes = (
+        "[playlist]\n"
+        "File1=/music/01.mp3\n"
+        "Title1=Metallica - One\n"
+        "Length1=447\n"
+        "NumberOfEntries=1\n"
+    ).encode()
+    for fname in ("mix.pls", "mix.txt"):
+        pls_lists = parse_import(fname, pls_bytes)
+        assert len(pls_lists) == 1
+        assert pls_lists[0].rows == [ImportRow("Metallica", "One", duration_ms=447000)]
+
+    # Global ZIP list limit (MAX_LISTS)
+    buf_lists = io.BytesIO()
+    with zipfile.ZipFile(buf_lists, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for i in range(MAX_LISTS + 1):
+            zf.writestr(f"p{i:03d}.csv", "Track Name,Artist Name(s)\nSong,Band\n")
+    with pytest.raises(ImportFormatError) as err_lists:
+        parse_import("many.zip", buf_lists.getvalue())
+    assert err_lists.value.code == "too_many_rows"
+
+    # Global ZIP total row budget (MAX_TOTAL_ROWS across multiple lists)
+    buf_rows = io.BytesIO()
+    row_line = "S,A\n"
+    rows_per_csv = 9000
+    num_csvs = (MAX_TOTAL_ROWS // rows_per_csv) + 2
+    csv_body = "Track Name,Artist Name(s)\n" + (row_line * rows_per_csv)
+    with zipfile.ZipFile(buf_rows, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for i in range(num_csvs):
+            zf.writestr(f"big{i}.csv", csv_body)
+    with pytest.raises(ImportFormatError) as err_rows:
+        parse_import("huge.zip", buf_rows.getvalue())
+    assert err_rows.value.code == "too_many_rows"

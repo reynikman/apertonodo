@@ -102,6 +102,8 @@ def test_no_endpoint_stays_open_by_accident() -> None:
         # List here is independent, not from guard.py: otherwise the guard
         # would agree with any edit to the lock.
         if not path or path in (
+            "/",
+            "/robots.txt",
             "/v1/health",
             "/v1/auth/login",
             "/v1/auth/claim",
@@ -117,6 +119,9 @@ def test_no_endpoint_stays_open_by_accident() -> None:
             "/app/sw.js",
             "/app/icon.svg",
             "/app/icon-maskable.svg",
+            "/app/icon-192.png",
+            "/app/icon-512.png",
+            "/app/apple-touch-icon.png",
             "/app/icons.js",
             "/app/genres/alternative-v1.jpg",
             "/app/genres/books-v1.jpg",
@@ -194,6 +199,39 @@ def test_production_app_is_locked() -> None:
     """`app.main:app` is what uvicorn runs in the container."""
     response = TestClient(production.app).get("/v1/search", params={"q": "duality"})
     assert response.status_code == 401
+
+
+def test_root_redirect_and_robots_only_open_for_get_head_http() -> None:
+    """GET/HEAD / -> 307 /app/ and /robots.txt -> 200; POST and WebSocket stay locked."""
+    app = create_app(database_url=None, catalog=CATALOG, api_key=KEY)
+    client = TestClient(app)
+
+    for method in ("GET", "HEAD"):
+        root_resp = client.request(method, "/", follow_redirects=False)
+        assert root_resp.status_code == 307
+        assert root_resp.headers["location"] == "/app/"
+        assert root_resp.headers["x-content-type-options"] == "nosniff"
+        assert root_resp.headers["referrer-policy"] == "no-referrer"
+        assert root_resp.headers["cache-control"] == "no-store"
+
+        robots_resp = client.request(method, "/robots.txt", follow_redirects=False)
+        assert robots_resp.status_code == 200
+        assert robots_resp.headers["content-type"].startswith("text/plain")
+        assert robots_resp.headers["x-content-type-options"] == "nosniff"
+        assert robots_resp.headers["referrer-policy"] == "no-referrer"
+        assert robots_resp.headers["cache-control"] == "no-store"
+        if method == "GET":
+            assert "User-agent: *" in robots_resp.text
+            assert "Disallow: /" in robots_resp.text
+        else:
+            assert robots_resp.content == b""
+
+    assert client.post("/", follow_redirects=False).status_code == 401
+    assert client.post("/robots.txt", follow_redirects=False).status_code == 401
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/"):
+            pass
 
 
 @pytest.mark.parametrize("env", [{}, {"MUSIC_API_KEY": ""}, {"MUSIC_API_KEY": "test"}])

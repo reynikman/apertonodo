@@ -41,6 +41,9 @@ OPEN_PATHS = frozenset(
         "/app/sw.js",
         "/app/icon.svg",
         "/app/icon-maskable.svg",
+        "/app/icon-192.png",
+        "/app/icon-512.png",
+        "/app/apple-touch-icon.png",
         "/app/icons.js",
         "/app/genres/alternative-v1.jpg",
         "/app/genres/books-v1.jpg",
@@ -179,6 +182,12 @@ class ApiKeyGuard:
     def _allowed(self, scope: dict[str, Any]) -> bool:
         raw_path = str(scope.get("path", ""))
         method = str(scope.get("method", "GET"))
+        if (
+            scope.get("type", "http") == "http"
+            and method in ("GET", "HEAD")
+            and raw_path in ("/", "/robots.txt")
+        ):
+            return True
         if (
             scope.get("type", "http") == "http"
             and method in ("GET", "POST")

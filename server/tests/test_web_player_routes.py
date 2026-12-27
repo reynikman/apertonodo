@@ -64,6 +64,9 @@ EXPECTED_ASSETS: list[tuple[str, str, str]] = [
     ("/app/sw.js", "text/javascript; charset=utf-8", "no-store"),
     ("/app/icon.svg", "image/svg+xml; charset=utf-8", "public, max-age=86400"),
     ("/app/icon-maskable.svg", "image/svg+xml; charset=utf-8", "public, max-age=86400"),
+    ("/app/icon-192.png", "image/png", "public, max-age=86400"),
+    ("/app/icon-512.png", "image/png", "public, max-age=86400"),
+    ("/app/apple-touch-icon.png", "image/png", "public, max-age=86400"),
     *[(f"/app/{name}", "text/css; charset=utf-8", "no-store") for name in CSS_FILES],
     *[(f"/app/{name}", "text/javascript; charset=utf-8", "no-store") for name in JS_MODULES],
     *[
@@ -87,7 +90,12 @@ FORBIDDEN_TEXT = (
 )
 ALLOWED_LOCAL_STORAGE_FILES = frozenset({"api.js", "app.js"})
 ALLOWED_LOCAL_STORAGE_KEY_IDENTIFIERS = frozenset(
-    {"PENDING_LOGOUT_STORAGE_KEY", "ERROR_REPORTS_STORAGE_KEY", "LAYOUT_PREFS_STORAGE_KEY"}
+    {
+        "PENDING_LOGOUT_STORAGE_KEY",
+        "ERROR_REPORTS_STORAGE_KEY",
+        "LAYOUT_PREFS_STORAGE_KEY",
+        "DEVICE_PREFS_STORAGE_KEY",
+    }
 )
 
 
@@ -207,6 +215,8 @@ def test_manifest_is_valid_and_matches_contract() -> None:
     assert manifest["icons"] == [
         {"src": "/app/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
         {"src": "/app/icon-maskable.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable"},
+        {"src": "/app/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/app/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
     ]
 
 
@@ -223,6 +233,7 @@ def test_html_has_no_inline_code_or_styles_and_only_local_assets() -> None:
     assert refs == [
         "/app/manifest.webmanifest",
         "/app/icon.svg",
+        "/app/apple-touch-icon.png",
         "/app/app.css",
         "/app/catalog.css",
         "/app/library.css",

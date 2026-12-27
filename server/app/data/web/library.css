@@ -7,6 +7,43 @@
   margin-bottom: 16px;
 }
 
+.library-media-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.library-import-card {
+  margin-top: 20px;
+}
+
+.library-import-input {
+  color: var(--textSecondary);
+  font-size: 13px;
+  max-width: 100%;
+}
+
+.library-import-input::file-selector-button,
+.library-import-input::-webkit-file-upload-button {
+  min-height: 44px;
+  padding: 0 16px;
+  margin-right: 12px;
+  background: var(--surfaceRaised);
+  color: var(--textPrimary);
+  border: 1px solid var(--borderStrong);
+  border-radius: 22px;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.library-import-input::file-selector-button:hover,
+.library-import-input::-webkit-file-upload-button:hover {
+  background: var(--navItemActive);
+  border-color: var(--accent);
+}
+
 .library-tab {
   min-height: 48px;
   padding: 0 18px;
@@ -83,6 +120,14 @@
   gap: 12px;
 }
 
+.library-row .cover {
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  object-fit: cover;
+  border-radius: 6px;
+}
+
 .library-row-meta {
   min-width: 0;
   flex: 1 1 160px;
@@ -125,6 +170,7 @@
   border: 1px solid var(--border);
   border-radius: 20px;
   color: var(--textPrimary);
+  overflow-wrap: anywhere;
 }
 
 .playlist-card:hover:not(:disabled) {
@@ -148,6 +194,8 @@
 .playlist-header .section-title {
   margin: 0;
   flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .library-dialog-backdrop {
@@ -158,8 +206,7 @@
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: var(--scrim);
-  opacity: 0.96;
+  background: var(--scrimStrong);
 }
 
 .library-dialog {
@@ -196,12 +243,29 @@
 
 .playlist-picker-item {
   width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
   justify-content: space-between;
   display: flex;
   align-items: center;
   gap: 8px;
   text-align: left;
-  border-radius: 16px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--textPrimary);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.playlist-picker-item:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--navItemActive);
+}
+
+.playlist-picker-item > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Ratings: 1-5 stars and dislike control */
@@ -375,6 +439,7 @@
 
 .key-table-wrap {
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
 }
 
@@ -387,10 +452,18 @@
 
 .key-table th,
 .key-table td {
-  padding: 10px 12px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--divider);
   text-align: left;
   vertical-align: middle;
+}
+
+.key-table td:first-child {
+  overflow-wrap: anywhere;
+}
+
+.key-table td:last-child {
+  white-space: nowrap;
 }
 
 .key-table th {

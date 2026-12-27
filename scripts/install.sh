@@ -99,6 +99,9 @@ fi
 
 echo
 echo "Apertonodo is running at $URL (from other devices: http://<this machine's address>:$PORT)"
+echo "  Web player: http://<this machine's address>:$PORT/app/"
+echo "  Admin:      http://<this machine's address>:$PORT/admin"
+echo "  (For remote access over the internet, put the server behind an HTTPS reverse proxy — see docs/reverse-proxy.md.)"
 echo "First login in the app:"
 echo "  address:  http://<this machine's address>:$PORT"
 echo "  name:     $ADMIN_USER"
