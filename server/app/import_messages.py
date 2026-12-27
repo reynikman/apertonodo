@@ -50,6 +50,12 @@ MESSAGES: dict[str, str] = {
     "Распакованный архив больше 50 МиБ.": (
         "Unpacked archive is larger than 50 MiB."
     ),
+    "Слишком много песен в одном импорте.": (
+        "Too many songs in a single import."
+    ),
+    "Слишком много списков в одном импорте.": (
+        "Too many playlists in a single import."
+    ),
     "Файл больше 10 МиБ.": "The file is larger than 10 MiB.",
     "Импорт": "Import",
     "Медиатека Apple Music": "Apple Music library",
